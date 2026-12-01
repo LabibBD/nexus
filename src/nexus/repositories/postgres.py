@@ -119,17 +119,20 @@ class PostgresJobRepository:
         worker_id: str = "local-worker",
     ) -> ExecutionOutcome:
         statement = select(JobRow).where(JobRow.id == job_id).with_for_update(skip_locked=True)
+        terminal_statuses = (JobStatus.SUCCEEDED.value, JobStatus.FAILED.value)
 
         with self._sessions.begin() as session:
             row = session.scalars(statement).first()
 
             if row is None:
+                # A duplicate may hold a lock while it checks a committed terminal row.
+                # A snapshot can prove terminality without authorizing any execution.
+                status = session.scalar(select(JobRow.status).where(JobRow.id == job_id))
+                if status in terminal_statuses:
+                    return ExecutionOutcome.ALREADY_TERMINAL
                 return ExecutionOutcome.RETRY
 
-            if row.status in (
-                JobStatus.SUCCEEDED.value,
-                JobStatus.FAILED.value,
-            ):
+            if row.status in terminal_statuses:
                 return ExecutionOutcome.ALREADY_TERMINAL
 
             if row.status != JobStatus.PENDING.value:

@@ -1546,3 +1546,24 @@ def test_audit_publisher_recovers_from_real_dynamodb_outage(
             pass
         finally:
             resource.meta.client.close()
+
+
+@pytest.mark.parametrize("terminal", ["succeeded", "failed"])
+def test_duplicate_can_acknowledge_locked_terminal_job(repository, engine, terminal):
+    from unittest.mock import Mock
+
+    from nexus.repositories.jobs import ExecutionOutcome
+
+    running = Job.submit(TaskType.SHA256, "locked terminal duplicate").start()
+    job = running.succeed("result") if terminal == "succeeded" else running.fail("error")
+    repository.add(job)
+    execute = Mock()
+
+    with engine.begin() as blocker:
+        blocker.execute(text("SELECT id FROM jobs WHERE id = :id FOR UPDATE"), {"id": job.id})
+        assert repository.execute_pending(job.id, execute) == ExecutionOutcome.ALREADY_TERMINAL
+
+    execute.assert_not_called()
+    assert repository.get(job.id) == job
+    assert read_retry_state(engine, job.id)["attempt_count"] == 0
+    assert read_audit_rows(engine) == []
