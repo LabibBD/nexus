@@ -12,6 +12,7 @@ from nexus.domain.events import EventPage, EventType, ExecutionEvent
 
 def create_local_dynamodb_resource(endpoint_url: str) -> Any:
     if endpoint_url not in {
+        "http://dynamodb:8000",
         "http://127.0.0.1:8000",
         "http://localhost:8000",
     }:

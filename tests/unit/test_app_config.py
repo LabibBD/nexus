@@ -17,3 +17,15 @@ def test_conflicting_repository_configuration():
             repository=InMemoryJobRepository(),
             database_url="postgresql+psycopg://unused",
         )
+
+
+def test_compose_database_password_is_url_encoded(monkeypatch):
+    from sqlalchemy.engine import make_url
+
+    from nexus.db.session import configured_database_url
+
+    monkeypatch.setenv("NEXUS_DB_HOST", "db")
+    monkeypatch.setenv("NEXUS_DB_PASSWORD", "local@:/?#")
+    monkeypatch.setenv("NEXUS_DB_NAME", "nexus_test")
+    url = make_url(configured_database_url())
+    assert (url.host, url.database, url.password) == ("db", "nexus_test", "local@:/?#")

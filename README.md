@@ -1,27 +1,23 @@
 # NEXUS
 
-Distributed Task Processing and Cloud Infrastructure Platform.
+NEXUS is a distributed SHA-256 task processor. FastAPI submits jobs to PostgreSQL, a transactional outbox publishes work to an SQS-compatible queue, workers commit results, and a separate audit publisher delivers execution history to DynamoDB.
 
-## Overview
+## Local quickstart
 
-NEXUS focuses on asynchronous task execution, distributed
-workers, persistent job management, fault tolerance and
-cloud-compatible backend infrastructure.
+Use Docker Engine with Docker Compose v2.20 or later and access to Docker Hub and PyPI for the first build. From a fresh clone:
 
-## Project Status
+```sh
+docker compose up -d --build --wait
+```
 
-Under active development.
+The API is at [http://localhost:8080/docs](http://localhost:8080/docs). The default local configuration starts two workers. Use `NEXUS_WORKER_REPLICAS=3 docker compose up -d --wait` to scale them, or pass `--scale worker=3`. Migrations, the queue and its dead-letter queue, and the audit table are initialized automatically.
 
-## Development Setup
+The API and infrastructure host bindings use loopback. The local-only database password defaults to `nexus_local_dev`. An existing clone's `.env` password must continue to match its PostgreSQL volume. Changing the environment does not rotate an initialized database password. Set `NEXUS_API_PORT`, `NEXUS_POSTGRES_PORT`, `NEXUS_SQS_PORT`, or `NEXUS_DYNAMODB_PORT` to avoid host-port conflicts. Use a different Compose project name for isolated data volumes. When upgrading an existing in-memory ElasticMQ instance, allow its work and DLQ to drain or preserve their messages before recreating that service.
 
-Requires Python 3.12.
+`docker compose stop` shuts down the applications and preserves all volumes. API liveness is at `/health`; PostgreSQL-backed readiness is at `/ready`. Runtime health checks follow recent successful work or polling.
 
-    pip install -e ".[dev]"
+## Development
 
-## Run the API
+Use Python 3.12 and see [AGENTS.md](AGENTS.md) for isolated test configuration. For host-only integration services, start `db sqs dynamodb` explicitly. For the full container pipeline, `python scripts/verify_compose.py --workers 2` submits jobs through the running API and checks their results and audit history. Use an isolated project name starting with `nexus-test-` for the optional `--exercise-audit-recovery` scenario, which temporarily stops that project's DynamoDB.
 
-    python -m uvicorn nexus.main:app --reload
-
-## Run Tests
-
-    python -m pytest
+See [development status](docs/DEVELOPMENT_STATUS.md) for milestones, measured results, and limitations.

@@ -1,43 +1,159 @@
 name: nexus
 
+x-app-env: &app-env
+  NEXUS_DB_HOST: db
+  NEXUS_DB_PASSWORD: ${NEXUS_DB_PASSWORD:-nexus_local_dev}
+  NEXUS_SQS_ENDPOINT_URL: http://sqs:9324
+  NEXUS_SQS_QUEUE_NAME: ${NEXUS_SQS_QUEUE_NAME:-nexus-jobs}
+  NEXUS_DYNAMODB_ENDPOINT_URL: http://dynamodb:8000
+  NEXUS_DYNAMODB_TABLE_NAME: ${NEXUS_DYNAMODB_TABLE_NAME:-nexus-execution-events}
+
+x-app: &app
+  image: nexus-app:local
+  build: .
+  init: true
+  stop_grace_period: 45s
+
+x-runtime: &runtime
+  <<: *app
+  restart: unless-stopped
+  environment:
+    <<: *app-env
+    NEXUS_HEALTH_FILE: /tmp/nexus-heartbeat
+  healthcheck:
+    test: ["CMD", "python", "-c", "import pathlib,time; assert time.time()-pathlib.Path('/tmp/nexus-heartbeat').stat().st_mtime < 15"]
+    interval: 3s
+    timeout: 3s
+    retries: 3
+    start_period: 10s
+
 services:
   db:
-    image: postgres:16
+    image: postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
     restart: unless-stopped
-
     environment:
       POSTGRES_DB: nexus
       POSTGRES_USER: nexus
-      POSTGRES_PASSWORD: ${NEXUS_DB_PASSWORD:?Set NEXUS_DB_PASSWORD}
-
+      POSTGRES_PASSWORD: ${NEXUS_DB_PASSWORD:-nexus_local_dev}
     ports:
-      - "127.0.0.1:5432:5432"
-
+      - "127.0.0.1:${NEXUS_POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
-
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U nexus -d nexus"]
-      interval: 5s
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U nexus -d nexus"]
+      interval: 3s
       timeout: 3s
-      retries: 10
+      retries: 15
 
   sqs:
-    image: softwaremill/elasticmq-native:1.7.1
+    image: softwaremill/elasticmq-native:1.7.1@sha256:e4580ab9ad1bd5cd37b4ba04911bc5ccc8cd2d9ab4de56ece65acee71c24e05c
     restart: unless-stopped
     ports:
-      - "127.0.0.1:9324:9324"
+      - "127.0.0.1:${NEXUS_SQS_PORT:-9324}:9324"
+    volumes:
+      - ./infrastructure/elasticmq.conf:/opt/elasticmq.conf:ro
+      - sqs_data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9324/?Action=ListQueues"]
+      interval: 3s
+      timeout: 4s
+      retries: 10
 
-  dynamodb:
-    image: amazon/dynamodb-local:2.6.0
-    command: "-jar DynamoDBLocal.jar -sharedDb -dbPath ./data"
-    working_dir: /home/dynamodblocal
-    restart: unless-stopped
-    ports:
-      - "127.0.0.1:8000:8000"
+  dynamodb-volume:
+    image: amazon/dynamodb-local:2.6.0@sha256:7c1ce43fddc5d38ce68bbdab7e0ea9df6844a85a3df9b5c905da918c1c276625
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-ec"]
+    command: ['chown "$$(id -u dynamodblocal):$$(id -g dynamodblocal)" /home/dynamodblocal/data']
     volumes:
       - dynamodb_data:/home/dynamodblocal/data
 
+  dynamodb:
+    image: amazon/dynamodb-local:2.6.0@sha256:7c1ce43fddc5d38ce68bbdab7e0ea9df6844a85a3df9b5c905da918c1c276625
+    command: ["-jar", "DynamoDBLocal.jar", "-sharedDb", "-dbPath", "./data"]
+    working_dir: /home/dynamodblocal
+    restart: unless-stopped
+    depends_on:
+      dynamodb-volume:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${NEXUS_DYNAMODB_PORT:-8000}:8000"
+    volumes:
+      - dynamodb_data:/home/dynamodblocal/data
+    healthcheck:
+      test:
+        - CMD
+        - curl
+        - --max-time
+        - "3"
+        - -fsS
+        - --aws-sigv4
+        - aws:amz:us-west-2:dynamodb
+        - --user
+        - local:local
+        - -H
+        - "Content-Type: application/x-amz-json-1.0"
+        - -H
+        - "X-Amz-Target: DynamoDB_20120810.ListTables"
+        - -d
+        - "{}"
+        - http://127.0.0.1:8000/
+      interval: 3s
+      timeout: 4s
+      retries: 10
+
+  migrate:
+    <<: *app
+    environment: *app-env
+    command: ["python", "-m", "alembic", "upgrade", "head"]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    <<: *app
+    restart: unless-stopped
+    environment: *app-env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${NEXUS_API_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/ready', timeout=3).close()"]
+      interval: 3s
+      timeout: 4s
+      retries: 5
+      start_period: 5s
+
+  publisher:
+    <<: *runtime
+    command: ["python", "-m", "nexus.runtime", "publisher"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      sqs:
+        condition: service_healthy
+
+  worker:
+    <<: *runtime
+    command: ["python", "-m", "nexus.runtime", "worker"]
+    scale: ${NEXUS_WORKER_REPLICAS:-2}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      sqs:
+        condition: service_healthy
+
+  audit-publisher:
+    <<: *runtime
+    command: ["python", "-m", "nexus.runtime", "audit-publisher"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      dynamodb:
+        condition: service_started
+
 volumes:
   postgres_data:
+  sqs_data:
   dynamodb_data:

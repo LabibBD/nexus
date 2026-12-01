@@ -1,4 +1,3 @@
-import os
 from pathlib import Path
 
 from alembic import context
@@ -6,10 +5,11 @@ from dotenv import dotenv_values
 from sqlalchemy import create_engine, pool
 
 from nexus.db.models import Base
+from nexus.db.session import configured_database_url
 
 project_root = Path(__file__).resolve().parents[1]
 
-database_url = os.environ.get("NEXUS_DATABASE_URL") or dotenv_values(project_root / ".env").get(
+database_url = configured_database_url() or dotenv_values(project_root / ".env").get(
     "NEXUS_DATABASE_URL"
 )
 

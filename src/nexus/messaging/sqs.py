@@ -11,6 +11,7 @@ from nexus.messaging.queue import Delivery
 
 def create_local_sqs_client(endpoint_url: str) -> Any:
     if endpoint_url not in {
+        "http://sqs:9324",
         "http://127.0.0.1:9324",
         "http://localhost:9324",
     }:

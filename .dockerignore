@@ -1,0 +1,13 @@
+**
+!requirements/
+!requirements/runtime.txt
+!pyproject.toml
+!README.md
+!alembic.ini
+!migrations/
+!migrations/**
+!src/
+!src/**
+**/__pycache__/
+**/*.pyc
+**/*.egg-info/

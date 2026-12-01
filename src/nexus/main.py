@@ -1,12 +1,12 @@
-import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from nexus.api.jobs import router as jobs_router
-from nexus.db.session import build_engine, build_session_factory
+from nexus.db.session import build_engine, build_session_factory, configured_database_url
 from nexus.repositories.jobs import InMemoryJobRepository, JobRepository
 from nexus.repositories.postgres import PostgresJobRepository
 from nexus.services.jobs import JobService
@@ -32,6 +32,7 @@ def create_app(
             with engine.connect() as connection:
                 connection.execute(text("SELECT 1 FROM jobs LIMIT 0"))
 
+            app.state.engine = engine
             app.state.job_service = JobService(PostgresJobRepository(build_session_factory(engine)))
 
             yield
@@ -58,13 +59,23 @@ def create_app(
             "service": "nexus",
         }
 
+    @app.get("/ready", tags=["System"])
+    def readiness_check() -> dict[str, str]:
+        if database_url is not None:
+            try:
+                with app.state.engine.connect() as connection:
+                    connection.execute(text("SELECT 1"))
+            except SQLAlchemyError as exc:
+                raise HTTPException(status_code=503, detail="Database unavailable") from exc
+        return {"status": "ready"}
+
     app.include_router(jobs_router)
 
     return app
 
 
 def create_postgres_app() -> FastAPI:
-    database_url = os.environ.get("NEXUS_DATABASE_URL")
+    database_url = configured_database_url()
 
     if not database_url:
         raise RuntimeError("NEXUS_DATABASE_URL is not configured")

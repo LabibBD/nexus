@@ -2,12 +2,15 @@ import argparse
 import logging
 import os
 import signal
+from collections.abc import Callable
+from pathlib import Path
 from threading import Event
 
+from botocore.exceptions import BotoCoreError, ClientError
 from dotenv import load_dotenv
 from sqlalchemy import text
 
-from nexus.db.session import build_engine, build_session_factory
+from nexus.db.session import build_engine, build_session_factory, configured_database_url
 from nexus.messaging.sqs import SQSJobQueue, create_local_sqs_client, ensure_job_queue
 from nexus.repositories.dynamodb import (
     DynamoDBExecutionEventRepository,
@@ -21,6 +24,16 @@ from nexus.services.publisher import OutboxPublisher
 from nexus.services.worker import Worker
 
 logger = logging.getLogger(__name__)
+
+
+def initialize[T](operation: Callable[[], T], stop: Event, role: str) -> T | None:
+    while not stop.is_set():
+        try:
+            return operation()
+        except (BotoCoreError, ClientError):
+            logger.exception("%s initialization failed; retrying", role)
+            stop.wait(2)
+    return None
 
 
 def main() -> None:
@@ -42,7 +55,14 @@ def main() -> None:
 
     load_dotenv()
 
-    database_url = os.environ["NEXUS_DATABASE_URL"]
+    database_url = configured_database_url()
+    if not database_url:
+        raise RuntimeError("NEXUS_DATABASE_URL is not configured")
+
+    health_path = os.environ.get("NEXUS_HEALTH_FILE")
+    heartbeat = Path(health_path) if health_path and args.role != "reconcile-dlq" else None
+    if heartbeat is not None:
+        heartbeat.unlink(missing_ok=True)
 
     logging.basicConfig(
         level=logging.INFO,
@@ -77,7 +97,9 @@ def main() -> None:
                 "nexus-execution-events",
             )
 
-            table = ensure_event_table(resource, table_name)
+            table = initialize(lambda: ensure_event_table(resource, table_name), stop, args.role)
+            if table is None:
+                return
 
             audit = AuditPublisher(
                 sessions,
@@ -101,7 +123,11 @@ def main() -> None:
             if args.role == "reconcile-dlq":
                 queue_url = client.get_queue_url(QueueName=queue_name)["QueueUrl"]
             else:
-                queue_url = ensure_job_queue(client, queue_name)
+                queue_url = initialize(
+                    lambda: ensure_job_queue(client, queue_name), stop, args.role
+                )
+                if queue_url is None:
+                    return
 
             queue = SQSJobQueue(client, queue_url)
 
@@ -141,6 +167,8 @@ def main() -> None:
         while not stop.is_set():
             try:
                 outcome = run_once()
+                if heartbeat is not None:
+                    heartbeat.touch()
 
                 if outcome is None:
                     stop.wait(0.25)
@@ -148,6 +176,8 @@ def main() -> None:
                     logger.info("%s outcome=%s", args.role, outcome)
 
             except Exception:
+                if heartbeat is not None:
+                    heartbeat.unlink(missing_ok=True)
                 logger.exception(
                     "%s operation failed; retrying",
                     args.role,
@@ -155,6 +185,8 @@ def main() -> None:
                 stop.wait(1)
 
     finally:
+        if heartbeat is not None:
+            heartbeat.unlink(missing_ok=True)
         if client is not None:
             client.close()
 
