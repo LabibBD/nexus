@@ -139,3 +139,9 @@ def test_unknown_payload_field(client):
     )
 
     assert response.status_code == 422
+
+
+def test_null_character_rejected(client):
+    response = submit_job(client, "hello\x00world")
+
+    assert response.status_code == 422

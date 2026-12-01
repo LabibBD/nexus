@@ -35,6 +35,9 @@ class Job:
         if not 1 <= len(input_text) <= 65536:
             raise ValueError("Input must contain 1 to 65536 characters")
 
+        if "\x00" in input_text:
+            raise ValueError("Input must not contain null characters")
+
         now = datetime.now(UTC)
 
         return cls(

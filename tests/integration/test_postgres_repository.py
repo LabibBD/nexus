@@ -114,3 +114,35 @@ def test_database_rejects_inconsistent_state(repository):
         repository.add(invalid)
 
     assert repository.get(job.id) is None
+
+
+def test_persistent_api_across_applications(
+    repository,
+    monkeypatch,
+):
+    from fastapi.testclient import TestClient
+
+    from nexus.main import create_postgres_app
+
+    monkeypatch.setenv(
+        "NEXUS_DATABASE_URL",
+        os.environ["NEXUS_TEST_DATABASE_URL"],
+    )
+
+    with TestClient(create_postgres_app()) as client:
+        response = client.post(
+            "/api/v1/jobs",
+            json={
+                "task_type": "sha256",
+                "input_text": "persistent API test",
+            },
+        )
+
+        assert response.status_code == 201
+        created = response.json()
+
+    with TestClient(create_postgres_app()) as client:
+        response = client.get(f"/api/v1/jobs/{created['id']}")
+
+        assert response.status_code == 200
+        assert response.json() == created

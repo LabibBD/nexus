@@ -102,3 +102,8 @@ def test_job_is_immutable() -> None:
 
     with pytest.raises(FrozenInstanceError):
         job.status = JobStatus.RUNNING
+
+
+def test_null_character_rejected():
+    with pytest.raises(ValueError, match="null characters"):
+        Job.submit(TaskType.SHA256, "hello\x00world")

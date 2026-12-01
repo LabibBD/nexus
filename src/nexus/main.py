@@ -1,21 +1,55 @@
+import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
+from sqlalchemy import text
 
 from nexus.api.jobs import router as jobs_router
+from nexus.db.session import build_engine, build_session_factory
 from nexus.repositories.jobs import InMemoryJobRepository, JobRepository
+from nexus.repositories.postgres import PostgresJobRepository
 from nexus.services.jobs import JobService
 
 
-def create_app(repository: JobRepository | None = None) -> FastAPI:
+def create_app(
+    repository: JobRepository | None = None,
+    *,
+    database_url: str | None = None,
+) -> FastAPI:
+    if repository is not None and database_url is not None:
+        raise ValueError("Specify either repository or database_url")
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if database_url is None:
+            yield
+            return
+
+        engine = build_engine(database_url)
+
+        try:
+            with engine.connect() as connection:
+                connection.execute(text("SELECT 1 FROM jobs LIMIT 0"))
+
+            app.state.job_service = JobService(PostgresJobRepository(build_session_factory(engine)))
+
+            yield
+        finally:
+            engine.dispose()
+
     app = FastAPI(
         title="NEXUS",
         description="Distributed Task Processing Platform",
         version="0.1.0",
+        lifespan=lifespan,
     )
 
-    if repository is None:
-        repository = InMemoryJobRepository()
+    if database_url is None:
+        if repository is None:
+            repository = InMemoryJobRepository()
 
-    app.state.job_service = JobService(repository)
+        app.state.job_service = JobService(repository)
 
     @app.get("/health", tags=["System"])
     def health_check() -> dict[str, str]:
@@ -27,6 +61,15 @@ def create_app(repository: JobRepository | None = None) -> FastAPI:
     app.include_router(jobs_router)
 
     return app
+
+
+def create_postgres_app() -> FastAPI:
+    database_url = os.environ.get("NEXUS_DATABASE_URL")
+
+    if not database_url:
+        raise RuntimeError("NEXUS_DATABASE_URL is not configured")
+
+    return create_app(database_url=database_url)
 
 
 app = create_app()
