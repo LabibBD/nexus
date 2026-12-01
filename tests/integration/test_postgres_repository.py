@@ -35,13 +35,13 @@ def engine():
 @pytest.fixture
 def repository(engine):
     with engine.begin() as connection:
-        connection.execute(text("TRUNCATE TABLE outbox, jobs"))
+        connection.execute(text("TRUNCATE TABLE audit_outbox, outbox, jobs"))
 
     try:
         yield PostgresJobRepository(build_session_factory(engine))
     finally:
         with engine.begin() as connection:
-            connection.execute(text("TRUNCATE TABLE outbox, jobs"))
+            connection.execute(text("TRUNCATE TABLE audit_outbox, outbox, jobs"))
 
 
 def test_add_and_retrieve_job(repository):
@@ -719,3 +719,200 @@ def test_failed_job_not_reexecuted(repository):
 
     execute.assert_not_called()
     assert repository.get(job.id) == job
+
+
+def read_audit_rows(engine):
+    with engine.connect() as connection:
+        return (
+            connection.execute(text("SELECT * FROM audit_outbox ORDER BY occurred_at, event_id"))
+            .mappings()
+            .all()
+        )
+
+
+def test_execution_records_audit_events(repository, engine):
+    from nexus.repositories.jobs import ExecutionOutcome
+    from nexus.services.worker import hash_job
+
+    job = Job.submit(TaskType.SHA256, "audit history")
+    repository.add(job)
+
+    assert (
+        repository.execute_pending(job.id, hash_job, worker_id="test-worker")
+        == ExecutionOutcome.COMPLETED
+    )
+
+    rows = read_audit_rows(engine)
+
+    assert len(rows) == 2
+    assert [row["event_type"] for row in rows] == ["started", "completed"]
+    assert all(row["job_id"] == job.id for row in rows)
+    assert all(row["worker_id"] == "test-worker" for row in rows)
+    assert all(row["attempt"] == 1 for row in rows)
+    assert all(row["delivered_at"] is None for row in rows)
+
+    assert repository.execute_pending(job.id, hash_job) == ExecutionOutcome.ALREADY_TERMINAL
+
+    assert read_audit_rows(engine) == rows
+
+
+def test_audit_insert_failure_rolls_back_job(repository, engine):
+    from sqlalchemy import event
+
+    from nexus.db.models import AuditOutboxRow
+    from nexus.services.worker import hash_job
+
+    job = Job.submit(TaskType.SHA256, "audit rollback")
+    repository.add(job)
+
+    def fail_insert(mapper, connection, target):
+        raise RuntimeError("Injected audit insert failure")
+
+    event.listen(AuditOutboxRow, "before_insert", fail_insert)
+
+    try:
+        with pytest.raises(RuntimeError, match="Injected audit insert failure"):
+            repository.execute_pending(job.id, hash_job)
+    finally:
+        event.remove(AuditOutboxRow, "before_insert", fail_insert)
+
+    assert repository.get(job.id) == job
+    assert read_audit_rows(engine) == []
+
+
+def test_failed_execution_creates_no_success_audit(repository, engine):
+    job = Job.submit(TaskType.SHA256, "failed execution")
+    repository.add(job)
+
+    def fail_execution(running):
+        raise RuntimeError("Computation failed")
+
+    with pytest.raises(RuntimeError, match="Computation failed"):
+        repository.execute_pending(job.id, fail_execution)
+
+    assert repository.get(job.id) == job
+    assert read_audit_rows(engine) == []
+
+
+def test_audit_publisher_empty(repository, engine):
+    from unittest.mock import Mock
+
+    from nexus.services.audit_publisher import AuditPublisher
+
+    destination = Mock()
+
+    publisher = AuditPublisher(build_session_factory(engine), destination)
+
+    assert publisher.publish_one() is None
+    destination.append.assert_not_called()
+
+
+def test_audit_publisher_failed_delivery(repository, engine):
+    from unittest.mock import Mock
+
+    from nexus.services.audit_publisher import AuditPublisher
+    from nexus.services.worker import hash_job
+
+    job = Job.submit(TaskType.SHA256, "retry audit")
+    repository.add(job)
+    repository.execute_pending(job.id, hash_job)
+
+    destination = Mock()
+    destination.append.side_effect = RuntimeError("DynamoDB unavailable")
+
+    publisher = AuditPublisher(build_session_factory(engine), destination)
+
+    with pytest.raises(RuntimeError, match="DynamoDB unavailable"):
+        publisher.publish_one()
+
+    assert all(row["delivered_at"] is None for row in read_audit_rows(engine))
+
+    assert repository.get(job.id).status == JobStatus.SUCCEEDED
+
+    destination.append.side_effect = None
+    destination.append.return_value = True
+
+    first_id = publisher.publish_one()
+    second_id = publisher.publish_one()
+
+    assert first_id is not None
+    assert second_id is not None
+    assert first_id != second_id
+
+    assert publisher.publish_one() is None
+
+    assert all(row["delivered_at"] is not None for row in read_audit_rows(engine))
+
+
+def test_audit_publisher_idempotent_replay(repository, engine):
+    from sqlalchemy import event
+
+    from nexus.db.models import AuditOutboxRow
+    from nexus.repositories.dynamodb import (
+        DynamoDBExecutionEventRepository,
+        create_local_dynamodb_resource,
+        ensure_event_table,
+    )
+    from nexus.services.audit_publisher import AuditPublisher
+    from nexus.services.worker import hash_job
+
+    endpoint = os.environ.get("NEXUS_TEST_DYNAMODB_ENDPOINT_URL")
+
+    if not endpoint:
+        pytest.skip("DynamoDB test endpoint not configured")
+
+    resource = create_local_dynamodb_resource(endpoint)
+    table = None
+
+    try:
+        table = ensure_event_table(
+            resource,
+            f"nexus-audit-test-{uuid4().hex}",
+        )
+
+        destination = DynamoDBExecutionEventRepository(table)
+
+        job = Job.submit(TaskType.SHA256, "audit replay")
+        repository.add(job)
+        repository.execute_pending(job.id, hash_job)
+
+        publisher = AuditPublisher(build_session_factory(engine), destination)
+
+        def fail_update(mapper, connection, target):
+            raise RuntimeError("Failure after DynamoDB write")
+
+        event.listen(AuditOutboxRow, "before_update", fail_update)
+
+        try:
+            with pytest.raises(RuntimeError, match="Failure after DynamoDB write"):
+                publisher.publish_one()
+        finally:
+            event.remove(AuditOutboxRow, "before_update", fail_update)
+
+        remote_events = destination.list_events(job.id).events
+        assert len(remote_events) == 1
+
+        first_event = remote_events[0]
+
+        assert all(row["delivered_at"] is None for row in read_audit_rows(engine))
+
+        assert publisher.publish_one() == first_event.event_id
+
+        assert destination.list_events(job.id).events == (first_event,)
+
+        assert publisher.publish_one() is not None
+        assert publisher.publish_one() is None
+
+        events = destination.list_events(job.id).events
+
+        assert len(events) == 2
+        assert [item.event_type.value for item in events] == ["started", "completed"]
+
+        assert all(row["delivered_at"] is not None for row in read_audit_rows(engine))
+
+    finally:
+        try:
+            if table is not None:
+                table.delete()
+        finally:
+            resource.meta.client.close()

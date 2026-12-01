@@ -1,5 +1,6 @@
 import hashlib
 import logging
+import os
 from collections.abc import Callable
 
 from nexus.domain.jobs import Job
@@ -23,10 +24,13 @@ class Worker:
         repository: JobExecutionRepository,
         queue: JobQueue,
         execute: Callable[[Job], str] = hash_job,
+        *,
+        worker_id: str | None = None,
     ) -> None:
         self._repository = repository
         self._queue = queue
         self._execute = execute
+        self._worker_id = worker_id or f"worker-{os.getpid()}"
 
     def run_once(
         self,
@@ -46,10 +50,7 @@ class Worker:
             )
             return ExecutionOutcome.RETRY
 
-        outcome = self._repository.execute_pending(
-            job_id,
-            self._execute,
-        )
+        outcome = self._repository.execute_pending(job_id, self._execute, worker_id=self._worker_id)
 
         if outcome in (
             ExecutionOutcome.COMPLETED,

@@ -6,6 +6,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     String,
     Text,
     Uuid,
@@ -92,5 +93,56 @@ class OutboxRow(Base):
             "published_at",
             "created_at",
             "job_id",
+        ),
+    )
+
+
+class AuditOutboxRow(Base):
+    __tablename__ = "audit_outbox"
+
+    job_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("jobs.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    event_id: Mapped[str] = mapped_column(
+        Text,
+        primary_key=True,
+    )
+    event_type: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+    )
+    occurred_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+    )
+    attempt: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+    )
+    worker_id: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+    )
+    delivered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "event_type IN ('started', 'completed', 'failed')",
+            name="ck_audit_outbox_event_type",
+        ),
+        CheckConstraint(
+            "attempt >= 1",
+            name="ck_audit_outbox_attempt",
+        ),
+        Index(
+            "ix_audit_outbox_delivery",
+            "delivered_at",
+            "occurred_at",
+            "event_id",
         ),
     )

@@ -51,4 +51,6 @@ class JobExecutionRepository(Protocol):
         self,
         job_id: UUID,
         execute: Callable[[Job], str],
+        *,
+        worker_id: str = "local-worker",
     ) -> ExecutionOutcome: ...

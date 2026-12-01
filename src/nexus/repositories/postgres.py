@@ -5,7 +5,8 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
-from nexus.db.models import JobRow, OutboxRow
+from nexus.db.models import AuditOutboxRow, JobRow, OutboxRow
+from nexus.domain.events import EventType, ExecutionEvent
 from nexus.domain.jobs import Job, JobStatus, TaskType
 from nexus.repositories.jobs import ExecutionOutcome
 
@@ -90,6 +91,8 @@ class PostgresJobRepository:
         self,
         job_id: UUID,
         execute: Callable[[Job], str],
+        *,
+        worker_id: str = "local-worker",
     ) -> ExecutionOutcome:
         statement = select(JobRow).where(JobRow.id == job_id).with_for_update(skip_locked=True)
 
@@ -110,6 +113,13 @@ class PostgresJobRepository:
 
             running = self._to_domain(row).start()
 
+            started_event = ExecutionEvent.create(
+                job_id,
+                EventType.STARTED,
+                1,
+                worker_id,
+            )
+
             row.status = running.status.value
             row.updated_at = running.updated_at
 
@@ -117,6 +127,26 @@ class PostgresJobRepository:
 
             result = execute(running)
             completed = running.succeed(result)
+
+            completed_event = ExecutionEvent.create(
+                job_id,
+                EventType.COMPLETED,
+                1,
+                worker_id,
+            )
+
+            for event in (started_event, completed_event):
+                session.add(
+                    AuditOutboxRow(
+                        job_id=event.job_id,
+                        event_id=event.event_id,
+                        event_type=event.event_type.value,
+                        occurred_at=event.occurred_at,
+                        attempt=event.attempt,
+                        worker_id=event.worker_id,
+                        delivered_at=None,
+                    )
+                )
 
             row.status = completed.status.value
             row.updated_at = completed.updated_at
