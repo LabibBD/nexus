@@ -43,7 +43,26 @@ class JobRow(Base):
     result: Mapped[str | None] = mapped_column(Text, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
+    attempt_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        server_default="0",
+    )
+
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
     __table_args__ = (
+        CheckConstraint(
+            "attempt_count BETWEEN 0 AND 3",
+            name="ck_jobs_attempt_count",
+        ),
+        CheckConstraint(
+            "next_attempt_at IS NULL OR status = 'pending'",
+            name="ck_jobs_retry_state",
+        ),
         CheckConstraint(
             "task_type IN ('sha256')",
             name="ck_jobs_task_type",

@@ -916,3 +916,202 @@ def test_audit_publisher_idempotent_replay(repository, engine):
                 table.delete()
         finally:
             resource.meta.client.close()
+
+
+def read_retry_state(engine, job_id):
+    with engine.connect() as connection:
+        return (
+            connection.execute(
+                text(
+                    "SELECT attempt_count, next_attempt_at, updated_at FROM jobs WHERE id = :job_id"
+                ),
+                {"job_id": job_id},
+            )
+            .mappings()
+            .one()
+        )
+
+
+def make_retry_due(engine, job_id):
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE jobs SET next_attempt_at = "
+                "CURRENT_TIMESTAMP - INTERVAL '1 second' "
+                "WHERE id = :job_id"
+            ),
+            {"job_id": job_id},
+        )
+
+
+def test_retry_backoff_and_eventual_success(repository, engine):
+    from nexus.domain.retries import RetryableTaskError
+    from nexus.repositories.jobs import ExecutionOutcome
+    from nexus.services.worker import hash_job
+
+    job = Job.submit(TaskType.SHA256, "recoverable failure")
+    repository.add(job)
+
+    calls = []
+
+    def execute(running):
+        calls.append(running.id)
+
+        if len(calls) == 1:
+            raise RetryableTaskError("Temporary task failure")
+
+        return hash_job(running)
+
+    assert repository.execute_pending(job.id, execute) == ExecutionOutcome.RETRY
+
+    assert repository.get(job.id).status == JobStatus.PENDING
+
+    first = read_retry_state(engine, job.id)
+
+    assert first["attempt_count"] == 1
+
+    delay = (first["next_attempt_at"] - first["updated_at"]).total_seconds()
+
+    assert delay == 2
+
+    # Force the gate safely into the future, independently
+    # of the speed of the test machine.
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE jobs SET next_attempt_at = "
+                "CURRENT_TIMESTAMP + INTERVAL '1 hour' "
+                "WHERE id = :job_id"
+            ),
+            {"job_id": job.id},
+        )
+
+    assert repository.execute_pending(job.id, execute) == ExecutionOutcome.RETRY
+
+    assert len(calls) == 1
+
+    assert read_retry_state(engine, job.id)["attempt_count"] == 1
+
+    make_retry_due(engine, job.id)
+
+    assert repository.execute_pending(job.id, execute) == ExecutionOutcome.COMPLETED
+
+    final = repository.get(job.id)
+
+    assert final.status == JobStatus.SUCCEEDED
+    assert final.result == hash_job(job)
+
+    state = read_retry_state(engine, job.id)
+
+    assert state["attempt_count"] == 2
+    assert state["next_attempt_at"] is None
+
+    rows = read_audit_rows(engine)
+
+    assert [(row["event_type"], row["attempt"]) for row in rows] == [
+        ("started", 1),
+        ("failed", 1),
+        ("started", 2),
+        ("completed", 2),
+    ]
+
+
+def test_retry_budget_exhausted(repository, engine):
+    from unittest.mock import Mock
+
+    from nexus.domain.retries import RetryableTaskError
+    from nexus.messaging.messages import encode_job_message
+    from nexus.messaging.queue import Delivery
+    from nexus.repositories.jobs import ExecutionOutcome
+    from nexus.services.worker import Worker
+
+    job = Job.submit(TaskType.SHA256, "permanent failure")
+    repository.add(job)
+
+    delivery = Delivery(
+        "test-message",
+        "test-receipt",
+        encode_job_message(job.id),
+    )
+
+    queue = Mock()
+    queue.receive.return_value = delivery
+
+    execute = Mock(side_effect=RetryableTaskError("Persistent computation failure"))
+
+    worker = Worker(
+        repository,
+        queue,
+        execute,
+        worker_id="retry-test",
+    )
+
+    for attempt in (1, 2):
+        assert worker.run_once() == ExecutionOutcome.RETRY
+
+        queue.acknowledge.assert_not_called()
+
+        state = read_retry_state(engine, job.id)
+
+        assert state["attempt_count"] == attempt
+
+        delay = (state["next_attempt_at"] - state["updated_at"]).total_seconds()
+
+        assert delay == 2**attempt
+
+        make_retry_due(engine, job.id)
+
+    assert worker.run_once() == ExecutionOutcome.FAILED
+
+    queue.acknowledge.assert_called_once_with(delivery)
+
+    final = repository.get(job.id)
+
+    assert final.status == JobStatus.FAILED
+    assert final.error == "Persistent computation failure"
+    assert final.result is None
+
+    state = read_retry_state(engine, job.id)
+
+    assert state["attempt_count"] == 3
+    assert state["next_attempt_at"] is None
+
+    assert execute.call_count == 3
+
+    # Redelivery must not trigger a fourth computation.
+    assert worker.run_once() == ExecutionOutcome.ALREADY_TERMINAL
+    assert execute.call_count == 3
+
+    rows = read_audit_rows(engine)
+
+    assert [(row["event_type"], row["attempt"]) for row in rows] == [
+        ("started", 1),
+        ("failed", 1),
+        ("started", 2),
+        ("failed", 2),
+        ("started", 3),
+        ("failed", 3),
+    ]
+
+
+def test_unexpected_error_preserves_retry_budget(repository, engine):
+    job = Job.submit(TaskType.SHA256, "unexpected failure")
+    repository.add(job)
+
+    def execute(running):
+        raise RuntimeError("Unexpected executor error")
+
+    with pytest.raises(
+        RuntimeError,
+        match="Unexpected executor error",
+    ):
+        repository.execute_pending(job.id, execute)
+
+    assert repository.get(job.id) == job
+
+    state = read_retry_state(engine, job.id)
+
+    assert state["attempt_count"] == 0
+    assert state["next_attempt_at"] is None
+
+    assert read_audit_rows(engine) == []

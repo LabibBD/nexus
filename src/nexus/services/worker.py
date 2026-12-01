@@ -54,6 +54,7 @@ class Worker:
 
         if outcome in (
             ExecutionOutcome.COMPLETED,
+            ExecutionOutcome.FAILED,
             ExecutionOutcome.ALREADY_TERMINAL,
         ):
             self._queue.acknowledge(delivery)

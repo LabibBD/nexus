@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import select
@@ -8,6 +9,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from nexus.db.models import AuditOutboxRow, JobRow, OutboxRow
 from nexus.domain.events import EventType, ExecutionEvent
 from nexus.domain.jobs import Job, JobStatus, TaskType
+from nexus.domain.retries import MAX_ATTEMPTS, RetryableTaskError, retry_delay_seconds
 from nexus.repositories.jobs import ExecutionOutcome
 
 
@@ -87,6 +89,23 @@ class PostgresJobRepository:
             rows = session.scalars(statement).all()
             return [self._to_domain(row) for row in rows]
 
+    @staticmethod
+    def _record_audit(
+        session: Session,
+        event: ExecutionEvent,
+    ) -> None:
+        session.add(
+            AuditOutboxRow(
+                job_id=event.job_id,
+                event_id=event.event_id,
+                event_type=event.event_type.value,
+                occurred_at=event.occurred_at,
+                attempt=event.attempt,
+                worker_id=event.worker_id,
+                delivered_at=None,
+            )
+        )
+
     def execute_pending(
         self,
         job_id: UUID,
@@ -111,42 +130,76 @@ class PostgresJobRepository:
             if row.status != JobStatus.PENDING.value:
                 return ExecutionOutcome.RETRY
 
+            if row.next_attempt_at is not None and row.next_attempt_at > datetime.now(UTC):
+                return ExecutionOutcome.RETRY
+
             running = self._to_domain(row).start()
 
-            started_event = ExecutionEvent.create(
-                job_id,
-                EventType.STARTED,
-                1,
-                worker_id,
-            )
+            row.attempt_count += 1
+            attempt = row.attempt_count
 
+            row.next_attempt_at = None
             row.status = running.status.value
             row.updated_at = running.updated_at
 
-            session.flush()
-
-            result = execute(running)
-            completed = running.succeed(result)
-
-            completed_event = ExecutionEvent.create(
-                job_id,
-                EventType.COMPLETED,
-                1,
-                worker_id,
+            self._record_audit(
+                session,
+                ExecutionEvent.create(
+                    job_id,
+                    EventType.STARTED,
+                    attempt,
+                    worker_id,
+                ),
             )
 
-            for event in (started_event, completed_event):
-                session.add(
-                    AuditOutboxRow(
-                        job_id=event.job_id,
-                        event_id=event.event_id,
-                        event_type=event.event_type.value,
-                        occurred_at=event.occurred_at,
-                        attempt=event.attempt,
-                        worker_id=event.worker_id,
-                        delivered_at=None,
-                    )
+            session.flush()
+
+            try:
+                result = execute(running)
+
+            except RetryableTaskError as exc:
+                failed = running.fail(str(exc) or "Task execution failed")
+
+                self._record_audit(
+                    session,
+                    ExecutionEvent.create(
+                        job_id,
+                        EventType.FAILED,
+                        attempt,
+                        worker_id,
+                    ),
                 )
+
+                row.updated_at = failed.updated_at
+
+                if attempt >= MAX_ATTEMPTS:
+                    row.status = failed.status.value
+                    row.error = failed.error
+                    row.result = None
+
+                    return ExecutionOutcome.FAILED
+
+                row.status = JobStatus.PENDING.value
+                row.error = None
+                row.result = None
+
+                row.next_attempt_at = failed.updated_at + timedelta(
+                    seconds=retry_delay_seconds(attempt)
+                )
+
+                return ExecutionOutcome.RETRY
+
+            completed = running.succeed(result)
+
+            self._record_audit(
+                session,
+                ExecutionEvent.create(
+                    job_id,
+                    EventType.COMPLETED,
+                    attempt,
+                    worker_id,
+                ),
+            )
 
             row.status = completed.status.value
             row.updated_at = completed.updated_at

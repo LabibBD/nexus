@@ -42,6 +42,7 @@ class InMemoryJobRepository:
 
 class ExecutionOutcome(StrEnum):
     COMPLETED = "completed"
+    FAILED = "failed"
     ALREADY_TERMINAL = "already_terminal"
     RETRY = "retry"
 
