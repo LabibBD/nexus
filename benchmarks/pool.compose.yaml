@@ -1,0 +1,7 @@
+services:
+  api:
+    environment:
+      NEXUS_BENCH_API_MAX_OVERFLOW: ${NEXUS_BENCH_API_MAX_OVERFLOW:-10}
+    command: ["python", "/benchmark/pool_api.py"]
+    volumes:
+      - ./benchmarks/pool_api.py:/benchmark/pool_api.py:ro

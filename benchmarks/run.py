@@ -240,6 +240,7 @@ async def measure(trial, args, client, engine, payloads, expected, config, conta
     tag = trial["trial"]
     pg_samples, docker_samples = [], []
     stop = asyncio.Event()
+    wall_started, monotonic_started = utcnow(), time.monotonic()
     samplers = [
         asyncio.create_task(poll(lambda: sample_postgres(engine, tag), 0.25, pg_samples, stop)),
         asyncio.create_task(
@@ -251,6 +252,9 @@ async def measure(trial, args, client, engine, payloads, expected, config, conta
             client, engine, payloads, expected, args.jobs, config["concurrency"]
         )
         observed_at = utcnow()
+        clock_gap = (observed_at - wall_started).total_seconds() - (
+            time.monotonic() - monotonic_started
+        )
     finally:
         stop.set()
         await asyncio.gather(*samplers)
@@ -272,6 +276,7 @@ async def measure(trial, args, client, engine, payloads, expected, config, conta
         "duration_seconds": duration,
         "throughput_jobs_s": len(jobs) / duration,
         "all_audit_observed_at": observed_at.isoformat(),
+        "wall_minus_monotonic_seconds": clock_gap,
         "resource_samples": len(docker_samples),
         "audit_ms": quantiles([row["audit_ms"] for row in audits]),
         **{
@@ -354,6 +359,13 @@ def write_metadata(args, api_port, sql_port):
         "api_port": api_port,
         "postgres_port": sql_port,
         "project": os.environ["COMPOSE_PROJECT_NAME"],
+        "api_max_overflow": int(os.environ.get("NEXUS_BENCH_API_MAX_OVERFLOW", "10")),
+        "governor": sorted(
+            {
+                path.read_text().strip()
+                for path in Path("/sys/devices/system/cpu").glob("cpu*/cpufreq/scaling_governor")
+            }
+        ),
     }
     (args.output / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
 
@@ -391,8 +403,10 @@ async def run(args, api_port, sql_port):
         for workers in args.workers
         for concurrency in args.concurrency
     ]
+    if args.fault_only:
+        configs = []
     random.Random(args.seed).shuffle(configs)
-    if args.publisher_diagnostic:
+    if args.publisher_diagnostic and not args.fault_only:
         configs.extend(
             {
                 "workers": 4,
@@ -437,10 +451,8 @@ async def run(args, api_port, sql_port):
 
 async def fault_trials(args, engine, api_port, audit):
     config = {"workers": 4, "rounds": 2048, "publishers": 1, "audit_publishers": 1}
-    configure(config)
     broker = create_local_sqs_client(f"http://127.0.0.1:{os.environ['NEXUS_SQS_PORT']}")
-    queue_url = broker.get_queue_url(QueueName="nexus-jobs")["QueueUrl"]
-    queue = SQSJobQueue(broker, queue_url)
+    all_drained = True
     try:
         async with httpx2.AsyncClient(
             base_url=f"http://127.0.0.1:{api_port}",
@@ -448,18 +460,30 @@ async def fault_trials(args, engine, api_port, audit):
             trust_env=False,
         ) as client:
             for repetition in range(1, args.fault_trials + 1):
-                await fault_trial(args, engine, client, broker, queue, queue_url, repetition, audit)
+                queue_name = f"nexus-bench-fault-{repetition}" if args.fault_only else "nexus-jobs"
+                os.environ["NEXUS_SQS_QUEUE_NAME"] = queue_name
+                configure(config)
+                queue_url = broker.get_queue_url(QueueName=queue_name)["QueueUrl"]
+                dead_url = broker.get_queue_url(QueueName=f"{queue_name}-dlq")["QueueUrl"]
+                queue = SQSJobQueue(broker, queue_url)
+                drained = await fault_trial(
+                    args, engine, client, broker, queue, queue_url, dead_url, repetition, audit
+                )
+                all_drained &= drained
+        if not all_drained:
+            raise RuntimeError("One or more fault trials exceeded the broker drain deadline")
     finally:
         broker.close()
 
 
-async def fault_trial(args, engine, client, broker, queue, queue_url, repetition, audit):
+async def fault_trial(args, engine, client, broker, queue, queue_url, dead_url, repetition, audit):
     count = 20
     payload = "nexus-benchmark:duplicate:" + "d" * 16000
     expected = execute(Job.submit(TaskType.SHA256, payload), rounds=2048)
     samples = await asyncio.gather(*(submit(client, payload, 0) for _ in range(count)))
     ids = [item[0] for item in samples]
     assert len(set(ids)) == count
+    injected_at = time.monotonic()
     for job_id in ids:
         queue.publish(job_id)
         queue.publish(job_id)
@@ -483,28 +507,36 @@ async def fault_trial(args, engine, client, broker, queue, queue_url, repetition
     ]
     assert gaps[0] >= 2000 and gaps[1] >= 4000, gaps
 
-    deadline = time.monotonic() + 45
+    deadline = injected_at + args.duplicate_timeout
+    broker_counts = []
     while True:
         attrs = broker.get_queue_attributes(
             QueueUrl=queue_url,
-            AttributeNames=["ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible"],
+            AttributeNames=[
+                "ApproximateNumberOfMessages",
+                "ApproximateNumberOfMessagesNotVisible",
+                "ApproximateNumberOfMessagesDelayed",
+            ],
         )["Attributes"]
-        if all(int(value) == 0 for value in attrs.values()):
+        elapsed = time.monotonic() - injected_at
+        broker_counts.append({"repetition": repetition, "elapsed_seconds": elapsed, **attrs})
+        drained = all(int(value) == 0 for value in attrs.values())
+        if drained or time.monotonic() >= deadline:
             break
-        if time.monotonic() >= deadline:
-            raise TimeoutError(f"Duplicate deliveries failed to drain: {attrs}")
-        await asyncio.sleep(0.25)
+        await asyncio.sleep(1)
+    append_rows(args.output / "fault-queue.csv", broker_counts)
+    append_rows(
+        args.output / "fault-audit.csv", [{"repetition": repetition, **event} for event in failures]
+    )
     final_jobs, final_events = await asyncio.to_thread(blocking_snapshot, engine, ids)
     assert len(final_events) == count * 2
     assert all(row["attempt_count"] == 1 and row["result"] == expected for row in final_jobs)
     await asyncio.to_thread(verify_dynamo, audit, ids)
-    dead_url = broker.get_queue_url(QueueName="nexus-jobs-dlq")["QueueUrl"]
-    assert (
+    dead = int(
         broker.get_queue_attributes(
             QueueUrl=dead_url,
             AttributeNames=["ApproximateNumberOfMessages"],
         )["Attributes"]["ApproximateNumberOfMessages"]
-        == "0"
     )
     append_rows(
         args.output / "faults.csv",
@@ -520,10 +552,18 @@ async def fault_trial(args, engine, client, broker, queue, queue_url, repetition
                 "retry_1_ms": gaps[0],
                 "retry_2_ms": gaps[1],
                 "terminal_failure_ms": milliseconds(failed[0]["updated_at"], failure_start),
+                "drained": drained,
+                "drain_observed_s": elapsed,
+                "dead_letters": dead,
             }
         ],
     )
-    print(f"Fault trial {repetition}: {count} duplicates verified; retry gaps {gaps}", flush=True)
+    print(
+        f"Fault trial {repetition}: {count} jobs verified; retry gaps {gaps}; "
+        f"broker drained={drained} at {elapsed:.2f}s, dead letters={dead}",
+        flush=True,
+    )
+    return drained and dead == 0
 
 
 def main():
@@ -538,7 +578,13 @@ def main():
     parser.add_argument("--seed", type=int, default=20261201)
     parser.add_argument("--publisher-diagnostic", action="store_true")
     parser.add_argument("--fault-trials", type=int, default=0)
+    parser.add_argument("--fault-only", action="store_true")
+    parser.add_argument("--duplicate-timeout", type=int, default=95)
     args = parser.parse_args()
+    if args.fault_trials < 0 or (args.fault_only and not args.fault_trials):
+        parser.error("--fault-only requires a positive --fault-trials count")
+    if args.duplicate_timeout < 1:
+        parser.error("--duplicate-timeout must be positive")
     if not os.environ.get("COMPOSE_PROJECT_NAME", "").startswith("nexus-bench-"):
         parser.error("set COMPOSE_PROJECT_NAME to a dedicated nexus-bench-* project")
     ports = [

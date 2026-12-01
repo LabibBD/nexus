@@ -27,3 +27,18 @@ Run from the repository root in Python 3.12 with the pinned Linux development de
 - The publisher diagnostic holds four workers, high concurrency and the one-round workload fixed while varying dispatch and audit publisher counts independently. It keeps the same outbox transactions and locks.
 
 `jobs.csv` and `audit.csv` contain raw timestamps and timings. `trials.jsonl` records every trial. `resources.csv` and `postgres.csv` contain resource and connection samples. `faults.csv` contains duplicate and retry trials. `metadata.json` records the revision, resource configuration, OS and images.
+
+## Diagnostics and plots
+
+While the benchmark containers still exist, `python -m benchmarks.publisher_spans /tmp/nexus-results` extracts logged dispatch and audit service times for matching IDs. Scaling down can remove a replica's logs, so check extracted counts against the dataset before using spans.
+
+To compare API pool caps of 15 and 32, run the following commands sequentially on the same dedicated stack. The diagnostic overlay keeps five retained pool connections and changes only the overflow limit.
+
+```bash
+NEXUS_BENCH_API_MAX_OVERFLOW=10 python -m benchmarks.pool /tmp/nexus-pool-15 --workers 4 --concurrency 32 --rounds 1 --jobs 300 --warmup 60 --trials 3
+NEXUS_BENCH_API_MAX_OVERFLOW=27 python -m benchmarks.pool /tmp/nexus-pool-32 --workers 4 --concurrency 32 --rounds 1 --jobs 300 --warmup 60 --trials 3
+```
+
+Install the pins in `benchmarks/requirements.txt` for plotting and summary generation. Run `python -m benchmarks.calibrate /tmp/nexus-hash-cost.csv` outside the timed trials to measure raw compute cost. Run `python -m benchmarks.summarize /tmp/nexus-results` to verify raw counts and generate configuration summaries. Run `python -m benchmarks.plot /tmp/nexus-results /tmp/nexus-charts` to recreate the figures from the full default matrix and publisher experiment.
+
+For the independent recovery samples, start only PostgreSQL, ElasticMQ, and DynamoDB with the base Compose file in a separate `nexus-bench-*` project. Create and migrate a database called `nexus_test`, set `NEXUS_TEST_DATABASE_URL` and the two loopback test endpoint variables to the project's alternate ports, and run `python -m benchmarks.recovery /tmp/nexus-recovery --trials 3`. The first trial runs full regressions with coverage. Subsequent trials repeat the real process kill and DynamoDB service stop/restart, keeping every timing and test log.
