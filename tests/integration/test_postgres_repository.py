@@ -35,13 +35,13 @@ def engine():
 @pytest.fixture
 def repository(engine):
     with engine.begin() as connection:
-        connection.execute(text("TRUNCATE TABLE jobs"))
+        connection.execute(text("TRUNCATE TABLE outbox, jobs"))
 
     try:
         yield PostgresJobRepository(build_session_factory(engine))
     finally:
         with engine.begin() as connection:
-            connection.execute(text("TRUNCATE TABLE jobs"))
+            connection.execute(text("TRUNCATE TABLE outbox, jobs"))
 
 
 def test_add_and_retrieve_job(repository):
@@ -146,3 +146,77 @@ def test_persistent_api_across_applications(
 
         assert response.status_code == 200
         assert response.json() == created
+
+
+def test_pending_job_creates_outbox_event(
+    repository,
+    engine,
+):
+    job = Job.submit(TaskType.SHA256, "outbox test")
+    repository.add(job)
+
+    with engine.connect() as connection:
+        row = connection.execute(
+            text("SELECT job_id, published_at FROM outbox WHERE job_id = :job_id"),
+            {"job_id": job.id},
+        ).one()
+
+    assert row.job_id == job.id
+    assert row.published_at is None
+
+
+def test_outbox_failure_rolls_back_job(
+    repository,
+    engine,
+):
+    from sqlalchemy import event
+
+    from nexus.db.models import OutboxRow
+
+    job = Job.submit(TaskType.SHA256, "rollback test")
+
+    def fail_insert(mapper, connection, target):
+        raise RuntimeError("Simulated outbox failure")
+
+    event.listen(
+        OutboxRow,
+        "before_insert",
+        fail_insert,
+    )
+
+    try:
+        with pytest.raises(
+            RuntimeError,
+            match="Simulated outbox failure",
+        ):
+            repository.add(job)
+    finally:
+        event.remove(
+            OutboxRow,
+            "before_insert",
+            fail_insert,
+        )
+
+    assert repository.get(job.id) is None
+
+    with engine.connect() as connection:
+        count = connection.execute(text("SELECT COUNT(*) FROM outbox")).scalar_one()
+
+    assert count == 0
+
+
+def test_terminal_job_does_not_create_outbox(
+    repository,
+    engine,
+):
+    job = Job.submit(TaskType.SHA256, "hello")
+    completed = job.start().succeed("result")
+
+    repository.add(completed)
+
+    assert repository.get(job.id) == completed
+
+    with engine.connect() as connection:
+        count = connection.execute(text("SELECT COUNT(*) FROM outbox")).scalar_one()
+
+    assert count == 0

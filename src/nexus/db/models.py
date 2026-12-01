@@ -4,6 +4,7 @@ from uuid import UUID
 from sqlalchemy import (
     CheckConstraint,
     DateTime,
+    ForeignKey,
     Index,
     String,
     Text,
@@ -63,4 +64,33 @@ class JobRow(Base):
             name="ck_jobs_error",
         ),
         Index("ix_jobs_created_at_id", "created_at", "id"),
+    )
+
+
+class OutboxRow(Base):
+    __tablename__ = "outbox"
+
+    job_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("jobs.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+    )
+
+    published_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    __table_args__ = (
+        Index(
+            "ix_outbox_publication",
+            "published_at",
+            "created_at",
+            "job_id",
+        ),
     )

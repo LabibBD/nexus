@@ -4,7 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
-from nexus.db.models import JobRow
+from nexus.db.models import JobRow, OutboxRow
 from nexus.domain.jobs import Job, JobStatus, TaskType
 
 
@@ -45,6 +45,18 @@ class PostgresJobRepository:
         try:
             with self._sessions.begin() as session:
                 session.add(self._to_row(job))
+
+                session.flush()
+
+                if job.status == JobStatus.PENDING:
+                    session.add(
+                        OutboxRow(
+                            job_id=job.id,
+                            created_at=job.created_at,
+                            published_at=None,
+                        )
+                    )
+
         except IntegrityError as exc:
             if getattr(exc.orig, "sqlstate", None) == "23505":
                 raise ValueError(f"Job already exists: {job.id}") from exc
