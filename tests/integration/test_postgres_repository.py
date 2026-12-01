@@ -220,3 +220,202 @@ def test_terminal_job_does_not_create_outbox(
         count = connection.execute(text("SELECT COUNT(*) FROM outbox")).scalar_one()
 
     assert count == 0
+
+
+def test_publisher_empty_outbox(repository, engine):
+    from unittest.mock import Mock
+
+    from nexus.services.publisher import OutboxPublisher
+
+    queue = Mock()
+    publisher = OutboxPublisher(build_session_factory(engine), queue)
+
+    assert publisher.publish_one() is None
+    queue.publish.assert_not_called()
+
+
+def test_publisher_delivers_to_sqs(repository, engine):
+    from nexus.messaging.messages import decode_job_message
+    from nexus.messaging.sqs import (
+        SQSJobQueue,
+        create_local_sqs_client,
+    )
+    from nexus.services.publisher import OutboxPublisher
+
+    endpoint = os.environ.get("NEXUS_TEST_SQS_ENDPOINT_URL")
+
+    if not endpoint:
+        pytest.skip("SQS test endpoint not configured")
+
+    client = create_local_sqs_client(endpoint)
+    queue_url = None
+
+    try:
+        queue_url = client.create_queue(QueueName=f"nexus-publisher-{uuid4().hex}")["QueueUrl"]
+
+        queue = SQSJobQueue(client, queue_url)
+
+        job = Job.submit(TaskType.SHA256, "publish me")
+        repository.add(job)
+
+        publisher = OutboxPublisher(build_session_factory(engine), queue)
+
+        assert publisher.publish_one() == job.id
+
+        delivery = queue.receive(wait_seconds=2)
+
+        assert delivery is not None
+        assert decode_job_message(delivery.body) == job.id
+
+        queue.acknowledge(delivery)
+
+        with engine.connect() as connection:
+            published_at = connection.execute(
+                text("SELECT published_at FROM outbox WHERE job_id = :job_id"),
+                {"job_id": job.id},
+            ).scalar_one()
+
+        assert published_at is not None
+        assert publisher.publish_one() is None
+        assert queue.receive(wait_seconds=1) is None
+
+    finally:
+        try:
+            if queue_url is not None:
+                client.delete_queue(QueueUrl=queue_url)
+        finally:
+            client.close()
+
+
+def test_publisher_retries_failed_send(repository, engine):
+    from unittest.mock import Mock
+
+    from nexus.services.publisher import OutboxPublisher
+
+    job = Job.submit(TaskType.SHA256, "retry test")
+    repository.add(job)
+
+    queue = Mock()
+    queue.publish.side_effect = RuntimeError("Queue unavailable")
+
+    publisher = OutboxPublisher(build_session_factory(engine), queue)
+
+    with pytest.raises(RuntimeError, match="Queue unavailable"):
+        publisher.publish_one()
+
+    with engine.connect() as connection:
+        published_at = connection.execute(
+            text("SELECT published_at FROM outbox WHERE job_id = :job_id"),
+            {"job_id": job.id},
+        ).scalar_one()
+
+    assert published_at is None
+
+    queue.publish.side_effect = None
+    queue.publish.return_value = "message-id"
+
+    assert publisher.publish_one() == job.id
+    assert publisher.publish_one() is None
+    assert queue.publish.call_count == 2
+
+
+def test_publisher_duplicate_after_database_failure(
+    repository,
+    engine,
+):
+    from unittest.mock import Mock, call
+
+    from sqlalchemy import event
+
+    from nexus.db.models import OutboxRow
+    from nexus.services.publisher import OutboxPublisher
+
+    job = Job.submit(TaskType.SHA256, "duplicate test")
+    repository.add(job)
+
+    queue = Mock()
+    publisher = OutboxPublisher(build_session_factory(engine), queue)
+
+    def fail_update(mapper, connection, target):
+        raise RuntimeError("Failure after message send")
+
+    event.listen(OutboxRow, "before_update", fail_update)
+
+    try:
+        with pytest.raises(RuntimeError, match="Failure after message send"):
+            publisher.publish_one()
+    finally:
+        event.remove(OutboxRow, "before_update", fail_update)
+
+    queue.publish.assert_called_once_with(job.id)
+
+    assert publisher.publish_one() == job.id
+    assert publisher.publish_one() is None
+
+    assert queue.publish.call_args_list == [
+        call(job.id),
+        call(job.id),
+    ]
+
+
+def test_concurrent_publishers_skip_locked_rows(
+    repository,
+    engine,
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from unittest.mock import Mock
+
+    from nexus.services.publisher import OutboxPublisher
+
+    first = Job.submit(TaskType.SHA256, "first")
+    second = Job.submit(TaskType.SHA256, "second")
+
+    repository.add(first)
+    repository.add(second)
+
+    ordered = sorted(
+        [first, second],
+        key=lambda job: (job.created_at, job.id),
+    )
+
+    entered = Event()
+    release = Event()
+
+    def delayed_publish(job_id):
+        entered.set()
+
+        if not release.wait(timeout=10):
+            raise TimeoutError("Publisher synchronization failed")
+
+        return "first-message"
+
+    queue_a = Mock()
+    queue_a.publish.side_effect = delayed_publish
+
+    queue_b = Mock()
+
+    sessions = build_session_factory(engine)
+
+    publisher_a = OutboxPublisher(sessions, queue_a)
+    publisher_b = OutboxPublisher(sessions, queue_b)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        future_a = executor.submit(publisher_a.publish_one)
+
+        try:
+            assert entered.wait(timeout=5)
+
+            future_b = executor.submit(publisher_b.publish_one)
+
+            assert future_b.result(timeout=5) == ordered[1].id
+
+        finally:
+            release.set()
+
+        assert future_a.result(timeout=5) == ordered[0].id
+
+    queue_a.publish.assert_called_once_with(ordered[0].id)
+    queue_b.publish.assert_called_once_with(ordered[1].id)
+
+    assert publisher_a.publish_one() is None
