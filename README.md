@@ -2,6 +2,7 @@
 
 **Reliable distributed task processing and asynchronous execution.**
 
+[![NEXUS CI](https://github.com/LabibBD/nexus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/LabibBD/nexus/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/Python-3.12-blue)
 ![FastAPI](https://img.shields.io/badge/FastAPI-REST_API-009688)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-Transactional_State-4169E1)
