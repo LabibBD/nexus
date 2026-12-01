@@ -34,3 +34,9 @@ Publisher and worker startup configure the source queue in place with a 30-secon
 All 99 tests passed with 88% statement coverage. The suite tested scheduled redelivery against PostgreSQL and ElasticMQ, poison-message routing on new and existing queues, visibility rounding, and recovery after an injected visibility failure. Ruff, dependency checks, and Alembic schema checks passed. The runtime entry point remains outside automated coverage.
 
 A valid job can remain pending after its delivery reaches the dead-letter queue. SQL reconciliation and controlled replay are the next Day 4 step, followed by worker termination and DynamoDB outage experiments. The current 30-second timeout is appropriate for the short hash operation. Longer tasks would need reassessment of visibility renewal and lock duration.
+
+### Dead-letter reconciliation
+
+Run `python -m nexus.runtime reconcile-dlq --limit 10` for a preview. Add `--apply` to replay pending jobs and acknowledge stale terminal deliveries. The command processes up to 100 available deliveries per invocation, and preview receives temporarily hide messages for the queue visibility period. Malformed bodies, missing jobs, and persisted running jobs stay in the DLQ for investigation. Pending deliveries are sent before the original is acknowledged. Replay leaves the SQL job, retry timestamp, attempt budget, and outbox history intact. An ambiguous send or failed DLQ acknowledgement can generate duplicates. The SQL row lock and terminal-state check protect the result, including when the job changes state between reconciliation and replay.
+
+The local suite passed 104 tests with 95% overall coverage and 67% runtime coverage. Tests covered real ElasticMQ dead-letter routing, preview and replay through the CLI, and injected send and acknowledgement failures followed by duplicate source delivery. PostgreSQL recorded one attempt and one completion despite replaying twice.

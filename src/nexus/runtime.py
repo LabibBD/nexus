@@ -16,6 +16,7 @@ from nexus.repositories.dynamodb import (
 )
 from nexus.repositories.postgres import PostgresJobRepository
 from nexus.services.audit_publisher import AuditPublisher
+from nexus.services.dead_letter import DeadLetterReconciler
 from nexus.services.publisher import OutboxPublisher
 from nexus.services.worker import Worker
 
@@ -27,10 +28,17 @@ def main() -> None:
 
     parser.add_argument(
         "role",
-        choices=["publisher", "worker", "audit-publisher"],
+        choices=["publisher", "worker", "audit-publisher", "reconcile-dlq"],
     )
 
+    parser.add_argument("--apply", action="store_true", help="Apply dead-letter actions")
+    parser.add_argument("--limit", type=int, help="Inspect at most this many dead-letter messages")
     args = parser.parse_args()
+    if args.role != "reconcile-dlq" and (args.apply or args.limit is not None):
+        parser.error("--apply and --limit require reconcile-dlq")
+    limit = 10 if args.limit is None else args.limit
+    if not 1 <= limit <= 100:
+        parser.error("--limit must be between 1 and 100")
 
     load_dotenv()
 
@@ -90,9 +98,29 @@ def main() -> None:
 
             client = create_local_sqs_client(endpoint)
 
-            queue_url = ensure_job_queue(client, queue_name)
+            if args.role == "reconcile-dlq":
+                queue_url = client.get_queue_url(QueueName=queue_name)["QueueUrl"]
+            else:
+                queue_url = ensure_job_queue(client, queue_name)
 
             queue = SQSJobQueue(client, queue_url)
+
+            if args.role == "reconcile-dlq":
+                dead_url = client.get_queue_url(QueueName=f"{queue_name}-dlq")["QueueUrl"]
+                reconciler = DeadLetterReconciler(
+                    PostgresJobRepository(sessions), SQSJobQueue(client, dead_url), queue
+                )
+                for _ in range(limit):
+                    if stop.is_set():
+                        break
+                    result = reconciler.reconcile_one(apply=args.apply)
+                    if result is None:
+                        break
+                    logger.info(
+                        "dlq message=%s job=%s outcome=%s action=%s",
+                        result.message_id, result.job_id, result.outcome, result.action,
+                    )
+                return
 
             if args.role == "publisher":
                 publisher = OutboxPublisher(sessions, queue)

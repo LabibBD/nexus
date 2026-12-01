@@ -1167,3 +1167,138 @@ def test_visibility_failure_preserves_committed_retry(repository, engine):
     make_retry_due(engine, job.id)
     assert worker.run_once() == ExecutionOutcome.COMPLETED
     assert read_retry_state(engine, job.id)["attempt_count"] == 2
+
+
+def test_dead_letter_replay_survives_failed_send_and_delete(repository, engine, worker_queue):
+    from unittest.mock import Mock
+
+    from nexus.messaging.messages import encode_job_message
+    from nexus.messaging.queue import Delivery
+    from nexus.repositories.jobs import ExecutionOutcome
+    from nexus.services.dead_letter import DeadLetterOutcome, DeadLetterReconciler
+    from nexus.services.worker import Worker
+
+    job = Job.submit(TaskType.SHA256, "replay only once in SQL")
+    repository.add(job)
+    delivery = Delivery("dead-id", "receipt", encode_job_message(job.id))
+    dead = Mock()
+    dead.receive.return_value = delivery
+    source = Mock(wraps=worker_queue)
+    reconciler = DeadLetterReconciler(repository, dead, source)
+
+    preview = reconciler.reconcile_one()
+    assert preview.outcome == DeadLetterOutcome.PENDING
+    assert preview.action == "retained"
+    source.publish.assert_not_called()
+    dead.acknowledge.assert_not_called()
+
+    source.publish.side_effect = OSError("send failed")
+    with pytest.raises(OSError, match="send failed"):
+        reconciler.reconcile_one(apply=True)
+    dead.acknowledge.assert_not_called()
+    source.publish.side_effect = None
+
+    dead.acknowledge.side_effect = OSError("delete failed")
+    with pytest.raises(OSError, match="delete failed"):
+        reconciler.reconcile_one(apply=True)
+    dead.acknowledge.side_effect = None
+    assert reconciler.reconcile_one(apply=True).action == "replayed"
+
+    worker = Worker(repository, worker_queue)
+    assert worker.run_once(wait_seconds=2) == ExecutionOutcome.COMPLETED
+    assert worker.run_once(wait_seconds=2) == ExecutionOutcome.ALREADY_TERMINAL
+    assert read_retry_state(engine, job.id)["attempt_count"] == 1
+    assert [row["event_type"] for row in read_audit_rows(engine)] == ["started", "completed"]
+
+    result = reconciler.reconcile_one(apply=True)
+    assert result.outcome == DeadLetterOutcome.TERMINAL
+    assert result.action == "acknowledged"
+    assert source.publish.call_count == 3
+
+
+@pytest.mark.parametrize("case", ["malformed", "missing", "running"])
+def test_dead_letter_retains_unresolved_messages(repository, case):
+    from unittest.mock import Mock
+
+    from nexus.messaging.messages import encode_job_message
+    from nexus.messaging.queue import Delivery
+    from nexus.services.dead_letter import DeadLetterReconciler
+
+    job = Job.submit(TaskType.SHA256, "manual review").start()
+    if case == "running":
+        repository.add(job)
+    body = "invalid" if case == "malformed" else encode_job_message(job.id)
+    dead = Mock()
+    dead.receive.return_value = Delivery("message", "receipt", body)
+    source = Mock()
+
+    result = DeadLetterReconciler(repository, dead, source).reconcile_one(apply=True)
+
+    assert result.outcome == case
+    assert result.action == "retained"
+    source.publish.assert_not_called()
+    dead.acknowledge.assert_not_called()
+
+
+@pytest.fixture
+def reliability_queues():
+    from nexus.messaging.sqs import create_local_sqs_client, ensure_job_queue
+
+    endpoint = os.environ.get("NEXUS_TEST_SQS_ENDPOINT_URL")
+    if not endpoint:
+        pytest.skip("SQS test endpoint not configured")
+
+    name = f"nexus-reliability-{uuid4().hex}"
+    client = create_local_sqs_client(endpoint)
+    urls = []
+    try:
+        urls.append(ensure_job_queue(client, name, max_receives=1))
+        urls.append(client.get_queue_url(QueueName=f"{name}-dlq")["QueueUrl"])
+        yield name, client, *urls
+    finally:
+        try:
+            for url in urls:
+                client.delete_queue(QueueUrl=url)
+        finally:
+            client.close()
+
+
+def test_reconcile_cli_previews_and_replays_real_dead_letter(
+    repository, reliability_queues, monkeypatch, caplog
+):
+    import logging
+    import sys
+    from unittest.mock import Mock
+
+    from nexus import runtime
+    from nexus.messaging.sqs import SQSJobQueue
+    from nexus.services.worker import Worker
+
+    name, client, source_url, dead_url = reliability_queues
+    source = SQSJobQueue(client, source_url)
+    dead = SQSJobQueue(client, dead_url)
+    job = Job.submit(TaskType.SHA256, "real broker redrive")
+    repository.add(job)
+    source.publish(job.id)
+    received = source.receive(wait_seconds=2)
+    assert received is not None
+    source.defer(received, 0)
+    assert source.receive(wait_seconds=1) is None
+
+    # Keep the preview immediately eligible for an explicit second invocation.
+    client.set_queue_attributes(QueueUrl=dead_url, Attributes={"VisibilityTimeout": "0"})
+    monkeypatch.setenv("NEXUS_DATABASE_URL", os.environ["NEXUS_TEST_DATABASE_URL"])
+    monkeypatch.setenv("NEXUS_SQS_ENDPOINT_URL", os.environ["NEXUS_TEST_SQS_ENDPOINT_URL"])
+    monkeypatch.setenv("NEXUS_SQS_QUEUE_NAME", name)
+    monkeypatch.setattr(runtime.signal, "signal", Mock())
+    monkeypatch.setattr(sys, "argv", ["nexus.runtime", "reconcile-dlq", "--limit", "1"])
+    caplog.set_level(logging.INFO)
+    runtime.main()
+    assert "outcome=pending action=retained" in caplog.text
+    assert source.receive(wait_seconds=0) is None
+
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--apply"])
+    runtime.main()
+    assert "outcome=pending action=replayed" in caplog.text
+    assert dead.receive(wait_seconds=0) is None
+    assert Worker(repository, source).run_once(wait_seconds=2) == "completed"
