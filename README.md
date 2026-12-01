@@ -16,8 +16,14 @@ The API and infrastructure host bindings use loopback. The local-only database p
 
 `docker compose stop` shuts down the applications and preserves all volumes. API liveness is at `/health`; PostgreSQL-backed readiness is at `/ready`. Runtime health checks follow recent successful work or polling.
 
+## Observability
+
+Application logs are JSON. Use `docker compose logs api publisher worker audit-publisher` to inspect them. The API exposes `/metrics` on its usual port. Each processing container exposes an internal metrics endpoint on port 9100.
+
+Start the optional local Prometheus service with `docker compose --profile monitoring up -d --wait`. The UI is at [http://localhost:9090](http://localhost:9090). Try `sum by (role, outcome) (rate(nexus_runtime_iterations_total[5m]))` to distinguish work, polling, retries, and errors. Worker iteration duration includes queue polling time.
+
 ## Development
 
-Use Python 3.12 and see [AGENTS.md](AGENTS.md) for isolated test configuration. For host-only integration services, start `db sqs dynamodb` explicitly. For the full container pipeline, `python scripts/verify_compose.py --workers 2` submits jobs through the running API and checks their results and audit history. Use an isolated project name starting with `nexus-test-` for the optional `--exercise-audit-recovery` scenario, which temporarily stops that project's DynamoDB.
+Use Python 3.12 and see [AGENTS.md](AGENTS.md) for isolated test configuration. For host-only integration services, start `db sqs dynamodb` explicitly. For the full container pipeline, `python scripts/verify_compose.py --workers 2` submits jobs through the running API and checks their results and audit history. Use an isolated project name starting with `nexus-test-` for the optional `--exercise-audit-recovery` scenario, which temporarily stops that project's DynamoDB. Add `--exercise-queue-recovery` to recreate its broker with work waiting.
 
 See [development status](docs/DEVELOPMENT_STATUS.md) for milestones, measured results, and limitations.

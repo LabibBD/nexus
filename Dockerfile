@@ -9,4 +9,4 @@ COPY src/ src/
 RUN python -m pip install --no-deps --no-build-isolation . && python -m pip check
 USER 10001:10001
 EXPOSE 8080
-CMD ["python", "-m", "uvicorn", "nexus.main:create_postgres_app", "--factory", "--host", "0.0.0.0", "--port", "8080", "--timeout-graceful-shutdown", "20"]
+CMD ["python", "-m", "nexus.serve"]

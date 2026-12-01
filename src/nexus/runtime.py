@@ -5,9 +5,11 @@ import signal
 from collections.abc import Callable
 from pathlib import Path
 from threading import Event
+from time import perf_counter
 
 from botocore.exceptions import BotoCoreError, ClientError
 from dotenv import load_dotenv
+from prometheus_client import start_http_server
 from sqlalchemy import text
 
 from nexus.db.session import build_engine, build_session_factory, configured_database_url
@@ -22,15 +24,20 @@ from nexus.services.audit_publisher import AuditPublisher
 from nexus.services.dead_letter import DeadLetterReconciler
 from nexus.services.publisher import OutboxPublisher
 from nexus.services.worker import Worker
+from nexus.telemetry import RuntimeMetrics, configure_logging
 
 logger = logging.getLogger(__name__)
 
 
-def initialize[T](operation: Callable[[], T], stop: Event, role: str) -> T | None:
+def initialize[T](
+    operation: Callable[[], T], stop: Event, role: str, metrics: RuntimeMetrics | None = None
+) -> T | None:
     while not stop.is_set():
         try:
             return operation()
         except (BotoCoreError, ClientError):
+            if metrics is not None:
+                metrics.initialization_failures.inc()
             logger.exception("%s initialization failed; retrying", role)
             stop.wait(2)
     return None
@@ -64,10 +71,9 @@ def main() -> None:
     if heartbeat is not None:
         heartbeat.unlink(missing_ok=True)
 
-    logging.basicConfig(
-        level=logging.INFO,
-        format=("%(asctime)s %(levelname)s pid=%(process)d %(message)s"),
-    )
+    configure_logging(args.role)
+    metrics_port = os.environ.get("NEXUS_METRICS_PORT")
+    metrics = RuntimeMetrics(args.role) if args.role != "reconcile-dlq" else None
 
     stop = Event()
 
@@ -79,8 +85,11 @@ def main() -> None:
 
     engine = build_engine(database_url)
     client = None
+    metrics_server = None
 
     try:
+        if metrics is not None and metrics_port:
+            metrics_server, _ = start_http_server(int(metrics_port), registry=metrics.registry)
         with engine.connect() as connection:
             for table in ("jobs", "outbox", "audit_outbox"):
                 connection.execute(text(f"SELECT 1 FROM {table} LIMIT 0"))
@@ -97,7 +106,9 @@ def main() -> None:
                 "nexus-execution-events",
             )
 
-            table = initialize(lambda: ensure_event_table(resource, table_name), stop, args.role)
+            table = initialize(
+                lambda: ensure_event_table(resource, table_name), stop, args.role, metrics
+            )
             if table is None:
                 return
 
@@ -124,7 +135,7 @@ def main() -> None:
                 queue_url = client.get_queue_url(QueueName=queue_name)["QueueUrl"]
             else:
                 queue_url = initialize(
-                    lambda: ensure_job_queue(client, queue_name), stop, args.role
+                    lambda: ensure_job_queue(client, queue_name), stop, args.role, metrics
                 )
                 if queue_url is None:
                     return
@@ -145,6 +156,10 @@ def main() -> None:
                     logger.info(
                         "dlq message=%s job=%s outcome=%s action=%s",
                         result.message_id, result.job_id, result.outcome, result.action,
+                        extra={
+                            "message_id": result.message_id, "job_id": result.job_id,
+                            "outcome": result.outcome, "action": result.action,
+                        },
                     )
                 return
 
@@ -164,29 +179,49 @@ def main() -> None:
                 queue_name,
             )
 
+        assert metrics is not None
         while not stop.is_set():
+            started = perf_counter()
             try:
                 outcome = run_once()
                 if heartbeat is not None:
                     heartbeat.touch()
-
-                if outcome is None:
-                    stop.wait(0.25)
-                else:
-                    logger.info("%s outcome=%s", args.role, outcome)
-
             except Exception:
                 if heartbeat is not None:
                     heartbeat.unlink(missing_ok=True)
-                logger.exception(
-                    "%s operation failed; retrying",
-                    args.role,
-                )
+                metrics.observe("error", perf_counter() - started)
+                logger.exception("%s operation failed; retrying", args.role)
                 stop.wait(1)
+                continue
+
+            if outcome is None:
+                metrics.observe("idle", perf_counter() - started)
+                stop.wait(0.25)
+                continue
+
+            fields: dict[str, object] = {}
+            match args.role:
+                case "worker":
+                    label = str(outcome)
+                case "publisher":
+                    label = "published"
+                    fields["job_id"] = outcome
+                case _:
+                    label = "delivered"
+                    fields["event_id"] = outcome
+            elapsed = perf_counter() - started
+            metrics.observe(label, elapsed)
+            logger.info(
+                "%s outcome=%s", args.role, outcome,
+                extra={**fields, "outcome": label, "duration_seconds": elapsed},
+            )
 
     finally:
         if heartbeat is not None:
             heartbeat.unlink(missing_ok=True)
+        if metrics_server is not None:
+            metrics_server.shutdown()
+            metrics_server.server_close()
         if client is not None:
             client.close()
 

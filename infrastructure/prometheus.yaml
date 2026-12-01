@@ -1,0 +1,13 @@
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: nexus-api
+    static_configs:
+      - targets: ["api:8080"]
+  - job_name: nexus-runtimes
+    dns_sd_configs:
+      - names: ["publisher", "worker", "audit-publisher"]
+        type: A
+        port: 9100
+        refresh_interval: 5s

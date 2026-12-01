@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import time
 from urllib.request import ProxyHandler, Request, build_opener
@@ -84,6 +85,40 @@ finally:
         == len(job_ids),
         "SQL dispatch markers to commit while workers are stopped",
     )
+
+
+def verify_telemetry(base, opener, workers: int, jobs: int) -> None:
+    def count(role: str, outcome: str, replica: int = 1) -> float:
+        code = (
+            "from urllib.request import urlopen; "
+            "print(urlopen('http://127.0.0.1:9100/metrics', timeout=3).read().decode())"
+        )
+        metrics = compose("exec", "-T", "--index", str(replica), role, "python", "-c", code)
+        match = re.search(
+            r'^nexus_runtime_iterations_total\{outcome="' + outcome + r'",role="' + role
+            + r'"\} ([0-9.e+]+)$',
+            metrics,
+            re.MULTILINE,
+        )
+        return float(match.group(1)) if match else 0
+
+    with opener.open(base + "/metrics", timeout=5) as response:
+        metrics = response.read().decode()
+    assert 'route="/api/v1/jobs",status="201"' in metrics
+
+    assert count("publisher", "published") >= jobs
+    assert sum(count("worker", "completed", i) for i in range(1, workers + 1)) >= jobs
+    assert count("audit-publisher", "delivered") >= 2 * jobs
+
+    def has_request_log() -> bool:
+        for line in compose("logs", "--no-log-prefix", "--tail", "100", "api").splitlines():
+            if line.startswith("{"):
+                entry = json.loads(line)
+                if entry.get("role") == "api" and entry.get("status") == 201:
+                    return True
+        return False
+
+    wait_for(has_request_log, "structured API submission logs")
 
 
 def main() -> None:
@@ -178,6 +213,7 @@ def main() -> None:
         assert compose("ps", "-q", "audit-publisher") == original_audit
         assert inspect_audit("{{.RestartCount}}") == original_restarts
     verify_audit(list(jobs))
+    verify_telemetry(base, opener, args.workers, len(jobs))
     print(
         f"Verified {args.workers} workers, {len(jobs)} SQL results, "
         f"and {2 * len(jobs)} audit events"

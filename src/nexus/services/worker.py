@@ -1,6 +1,7 @@
 import hashlib
 import logging
 import os
+import socket
 from collections.abc import Callable
 from datetime import UTC, datetime
 from math import ceil
@@ -32,7 +33,7 @@ class Worker:
         self._repository = repository
         self._queue = queue
         self._execute = execute
-        self._worker_id = worker_id or f"worker-{os.getpid()}"
+        self._worker_id = worker_id or f"{socket.gethostname()}:{os.getpid()}"
 
     def run_once(
         self,
@@ -49,6 +50,7 @@ class Worker:
             logger.warning(
                 "Invalid job message: %s",
                 delivery.message_id,
+                extra={"message_id": delivery.message_id},
             )
             return ExecutionOutcome.RETRY
 

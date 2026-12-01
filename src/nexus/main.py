@@ -1,7 +1,10 @@
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from time import perf_counter
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -10,6 +13,9 @@ from nexus.db.session import build_engine, build_session_factory, configured_dat
 from nexus.repositories.jobs import InMemoryJobRepository, JobRepository
 from nexus.repositories.postgres import PostgresJobRepository
 from nexus.services.jobs import JobService
+from nexus.telemetry import process_registry
+
+logger = logging.getLogger(__name__)
 
 
 def create_app(
@@ -51,6 +57,46 @@ def create_app(
             repository = InMemoryJobRepository()
 
         app.state.job_service = JobService(repository)
+
+    registry = process_registry()
+    requests = Counter(
+        "nexus_http_requests_total", "HTTP requests by route and status.",
+        ["method", "route", "status"], registry=registry,
+    )
+    latency = Histogram(
+        "nexus_http_request_duration_seconds", "HTTP request duration.",
+        ["method", "route"], registry=registry,
+    )
+
+    @app.middleware("http")
+    async def observe_request(request: Request, call_next):
+        if request.url.path in {"/metrics", "/health", "/ready"}:
+            return await call_next(request)
+        started = perf_counter()
+        status = 500
+        try:
+            response = await call_next(request)
+            status = response.status_code
+            return response
+        finally:
+            route = getattr(request.scope.get("route"), "path", "<unmatched>")
+            method = request.method
+            if method not in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}:
+                method = "OTHER"
+            elapsed = perf_counter() - started
+            requests.labels(method, route, str(status)).inc()
+            latency.labels(method, route).observe(elapsed)
+            logger.info(
+                "HTTP request",
+                extra={
+                    "method": method, "route": route, "status": status,
+                    "duration_seconds": elapsed,
+                },
+            )
+
+    @app.get("/metrics", include_in_schema=False)
+    def metrics() -> Response:
+        return Response(generate_latest(registry), headers={"Content-Type": CONTENT_TYPE_LATEST})
 
     @app.get("/health", tags=["System"])
     def health_check() -> dict[str, str]:
