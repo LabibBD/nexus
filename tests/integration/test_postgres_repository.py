@@ -1418,3 +1418,130 @@ runtime.main()
     assert [row["event_type"] for row in read_audit_rows(engine)] == ["started", "completed"]
     assert queue.receive(wait_seconds=0) is None
     print(f"SIGKILL to committed result observed in worker log: {recovery_seconds:.2f}s")
+
+
+@pytest.mark.skipif(
+    os.environ.get("NEXUS_TEST_DYNAMODB_OUTAGE") != "1",
+    reason="Set NEXUS_TEST_DYNAMODB_OUTAGE=1 to stop and restart local DynamoDB",
+)
+def test_audit_publisher_recovers_from_real_dynamodb_outage(
+    repository, engine, reliability_queues, tmp_path
+):
+    from contextlib import ExitStack
+
+    from nexus.repositories.dynamodb import (
+        DynamoDBExecutionEventRepository,
+        create_local_dynamodb_resource,
+    )
+    from nexus.services.worker import hash_job
+
+    endpoint = os.environ.get("NEXUS_TEST_DYNAMODB_ENDPOINT_URL")
+    if endpoint not in {"http://127.0.0.1:8000", "http://localhost:8000"}:
+        pytest.fail("Outage experiment requires the local Compose DynamoDB endpoint")
+
+    name, _, _, _ = reliability_queues
+    table_name = f"nexus-outage-test-{uuid4().hex}"
+    env = {
+        **os.environ,
+        "NEXUS_DATABASE_URL": os.environ["NEXUS_TEST_DATABASE_URL"],
+        "NEXUS_SQS_ENDPOINT_URL": os.environ["NEXUS_TEST_SQS_ENDPOINT_URL"],
+        "NEXUS_SQS_QUEUE_NAME": name,
+        "NEXUS_DYNAMODB_ENDPOINT_URL": endpoint,
+        "NEXUS_DYNAMODB_TABLE_NAME": table_name,
+    }
+    resource = create_local_dynamodb_resource(endpoint)
+    table = resource.Table(table_name)
+    events = DynamoDBExecutionEventRepository(table)
+    jobs = [Job.submit(TaskType.SHA256, f"outage job {index}") for index in range(3)]
+
+    def compose(*args):
+        subprocess.run(["docker", "compose", *args, "dynamodb"], check=True, timeout=45)
+
+    def audit_drained():
+        rows = read_audit_rows(engine)
+        return len(rows) == 2 * len(jobs) and all(row["delivered_at"] for row in rows)
+
+    try:
+        with ExitStack() as processes:
+            logs = {}
+            runtimes = {}
+            for role in ("audit-publisher", "worker", "publisher"):
+                log = tmp_path / f"{role}.log"
+                process = processes.enter_context(
+                    runtime_process(env, log, "-m", "nexus.runtime", role)
+                )
+                wait_for_process(
+                    process,
+                    log,
+                    lambda role=role, log=log: f"{role} started" in log.read_text(),
+                    role,
+                )
+                logs[role] = log
+                runtimes[role] = process
+
+            audit = runtimes["audit-publisher"]
+            audit_log = logs["audit-publisher"]
+            try:
+                compose("stop")
+                stopped_at = time.monotonic()
+                for job in jobs:
+                    repository.add(job)
+
+                wait_for_process(
+                    runtimes["worker"],
+                    logs["worker"],
+                    lambda: all(
+                        repository.get(job.id).status == JobStatus.SUCCEEDED for job in jobs
+                    ),
+                    "jobs to commit while DynamoDB is stopped",
+                )
+                sql_completed_at = time.monotonic()
+                wait_for_process(
+                    audit,
+                    audit_log,
+                    lambda: "EndpointConnectionError" in audit_log.read_text(),
+                    "audit publisher to observe the unavailable endpoint",
+                )
+                rows = read_audit_rows(engine)
+                assert len(rows) == 6
+                assert all(row["delivered_at"] is None for row in rows)
+            finally:
+                restart_requested_at = time.monotonic()
+                compose("start")
+
+            wait_for_process(audit, audit_log, audit_drained, "audit backlog to drain", timeout=40)
+            drained_at = time.monotonic()
+            histories = {}
+            for job in jobs:
+                assert repository.get(job.id).result == hash_job(job)
+                assert read_retry_state(engine, job.id)["attempt_count"] == 1
+                history = events.list_events(job.id).events
+                assert [event.event_type.value for event in history] == ["started", "completed"]
+                assert all(event.attempt == 1 for event in history)
+                histories[job.id] = history
+
+            # Simulate a DynamoDB write whose SQL delivery marker was lost.
+            with engine.begin() as connection:
+                connection.execute(
+                    text(
+                        "UPDATE audit_outbox SET delivered_at = NULL "
+                        "WHERE job_id = :job_id AND event_type = 'completed'"
+                    ),
+                    {"job_id": jobs[0].id},
+                )
+            wait_for_process(audit, audit_log, audit_drained, "idempotent audit replay")
+            assert events.list_events(jobs[0].id).events == histories[jobs[0].id]
+
+            print(
+                f"DynamoDB stop completion to 3 committed SQL results: "
+                f"{sql_completed_at - stopped_at:.2f}s; "
+                f"restart request to 6 delivered audit events: "
+                f"{drained_at - restart_requested_at:.2f}s; undelivered after recovery: 0"
+            )
+    finally:
+        try:
+            table.delete()
+        except resource.meta.client.exceptions.ResourceNotFoundException:
+            pass
+        finally:
+            resource.meta.client.close()

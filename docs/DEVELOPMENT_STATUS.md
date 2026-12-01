@@ -16,10 +16,9 @@ The earlier five-process demonstration and container recreation experiment are h
 
 ## Remaining roadmap
 
-1. Day 4 reliability. Implement SQS visibility-based scheduling and dead-letter routing, then reconcile dead-lettered jobs with SQL. Run real worker termination and DynamoDB outage experiments. Evaluate leases against the short SHA-256 workload before adding them.
-2. Day 5 infrastructure. Containerize runtimes, complete Compose orchestration and initialization, add health checks and GitHub Actions, and improve dependency reproducibility and observability.
-3. Day 6 evaluation. Benchmark one, two and multiple workers. Record throughput, latency percentiles, retry and recovery timing, concurrent correctness, hardware and methodology. Improve runtime coverage.
-4. Day 7 portfolio. Document architecture, API, quickstart, decisions, failure guarantees and measured results. Prepare interview explanations and evidence-based résumé bullets.
+1. Day 5 infrastructure. Containerize runtimes, complete Compose orchestration and initialization, add health checks and GitHub Actions, and improve dependency reproducibility and observability.
+2. Day 6 evaluation. Benchmark one, two and multiple workers. Record throughput, latency percentiles, retry and recovery timing, concurrent correctness, hardware and methodology. Improve runtime coverage.
+3. Day 7 portfolio. Document architecture, API, quickstart, decisions, failure guarantees and measured results. Prepare interview explanations and evidence-based résumé bullets.
 
 ## Baseline limitations
 
@@ -33,7 +32,7 @@ Publisher and worker startup configure the source queue in place with a 30-secon
 
 All 99 tests passed with 88% statement coverage. The suite tested scheduled redelivery against PostgreSQL and ElasticMQ, poison-message routing on new and existing queues, visibility rounding, and recovery after an injected visibility failure. Ruff, dependency checks, and Alembic schema checks passed. The runtime entry point remains outside automated coverage.
 
-A valid job can remain pending after its delivery reaches the dead-letter queue. SQL reconciliation and controlled replay are the next Day 4 step, followed by worker termination and DynamoDB outage experiments. The current 30-second timeout is appropriate for the short hash operation. Longer tasks would need reassessment of visibility renewal and lock duration.
+A valid job can remain pending after its delivery reaches the dead-letter queue until an operator applies reconciliation. The current 30-second timeout is appropriate for the short hash operation. Longer tasks would need reassessment of visibility renewal and lock duration.
 
 ### Dead-letter reconciliation
 
@@ -48,3 +47,13 @@ The crash integration test runs a real worker subprocess with a test hook that p
 Execution leases are deferred. The current workload is a bounded, side-effect-free SHA-256 calculation over at most 65,536 characters. The PostgreSQL connection owns the row lock and a killed worker's transaction rolls back. Queue visibility expiry supplies redelivery. A SQL lease would add heartbeats, expiry races, and fencing to the commit path while still leaving the broker visibility timeout in place. Revisit leases and visibility renewal if longer jobs, external effects, or measured stuck transactions make holding the row lock impractical. A live worker stuck inside a transaction can still hold the lock and exhaust queue delivery attempts.
 
 The local regression checkpoint passed 105 tests with 97% overall and 82% runtime statement coverage using Coverage.py subprocess instrumentation.
+
+### DynamoDB outage and final Day 4 verification
+
+The opt-in test runs the real dispatch publisher, worker, and audit publisher as subprocesses. It stops only DynamoDB Local with Docker Compose, submits three jobs through the transactional SQL repository, and waits for the original audit process to observe a connection error. All three jobs completed while DynamoDB was offline and their six audit rows remained undelivered. The same audit process drained the backlog after the container restarted. DynamoDB held three histories with one started/completed pair each. Clearing one SQL delivery marker forced a retry of the corresponding DynamoDB write, and the stored history stayed identical.
+
+In the final full run, the worker recovered in **30.21 s** from SIGKILL to observed completion. From completion of the DynamoDB stop command, all three SQL results were observed in **0.13 s**. From the restart request, all six audit events were marked delivered in **3.56 s**, with **zero** remaining for the experiment. These are local fault-experiment observations, including polling and startup overhead. They are workload- and environment-specific.
+
+To repeat the outage test, use the integration environment in AGENTS.md and enable `NEXUS_TEST_DYNAMODB_OUTAGE=1` before running pytest. It temporarily stops and restarts the local Compose service and uses a uniquely named test table, disposable queues, and the `nexus_test` database. To measure subprocess coverage with Coverage.py 7.10 or newer, pass `--cov=nexus --cov-config=<path>` with a coverage configuration containing `[run]` and `patch = subprocess`.
+
+Final Day 4 validation passed **106 tests** with **99% overall** and **96% runtime** statement coverage with subprocess tracing. Ruff, `pip check`, and Alembic's revision and schema checks passed. The audit experiment covers outage recovery after startup. A cold start during a DynamoDB outage can still fail during table initialization. Audit history is eventually consistent, and dead-letter replay remains bounded and operator-controlled.
