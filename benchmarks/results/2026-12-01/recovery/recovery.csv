@@ -1,0 +1,4 @@
+trial,sigkill_to_commit_s,offline_to_three_sql_results_s,dynamo_restart_to_six_events_s,undelivered
+1,30.22,0.14,3.46,0
+2,30.05,0.12,3.50,0
+3,30.05,0.19,4.54,0

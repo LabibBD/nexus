@@ -1,0 +1,4 @@
+repetition,duplicate_jobs,copies_injected,verified_results,audit_events,failure_job_id,failure_api_ms,retry_1_ms,retry_2_ms,terminal_failure_ms,drained,drain_observed_s,dead_letters
+1,20,40,20,40,4bbe639a-5a6e-4574-ab12-d3e19a0fc367,5.175504000362707,2272.695,4039.398,6437.391,True,30.770179023998935,0
+2,20,40,20,40,1ef66f9e-69fb-4dde-8e07-88060f9a9ef5,5.776213998615276,2230.056,4034.615,6425.088,True,30.925903324998217,0
+3,20,40,20,40,1792e9c5-ca2f-4b12-a904-fc1c55db39f1,5.010783999750856,2224.582,4026.586,6424.825,True,30.7079703849995,0

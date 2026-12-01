@@ -10,11 +10,11 @@ export NEXUS_API_PORT=48080 NEXUS_POSTGRES_PORT=45432
 export NEXUS_SQS_PORT=49324 NEXUS_DYNAMODB_PORT=48000
 
 docker compose --env-file /dev/null -f compose.yaml -f benchmarks/compose.yaml up -d --build --wait
-python -m benchmarks.run /tmp/nexus-results --jobs 300 --warmup 60 --trials 3 --publisher-diagnostic --fault-trials 3
+python -m benchmarks.run /tmp/nexus-results --jobs 300 --warmup 60 --trials 3 --publisher-diagnostic
 docker compose --env-file /dev/null -f compose.yaml -f benchmarks/compose.yaml stop
 ```
 
-Run from the repository root in Python 3.12 with the pinned Linux development dependencies and the package installed. Use a new results directory, free alternative loopback ports and a fresh Compose project for each campaign. Stop the benchmark project when finished to free resources while retaining its volumes. A pilot can use `--workers 2 --concurrency 4 --rounds 1 --jobs 36 --warmup 8 --trials 1`.
+Run from the repository root in Python 3.12 with the pinned Linux development dependencies and the package installed. Use a new results directory, free alternative loopback ports and a fresh Compose project for each campaign. Keep the host awake during the trials. Stop the benchmark project when finished to free resources while retaining its volumes. A pilot can use `--workers 2 --concurrency 4 --rounds 1 --jobs 36 --warmup 8 --trials 1`.
 
 ## Measurement design
 
@@ -42,3 +42,8 @@ NEXUS_BENCH_API_MAX_OVERFLOW=27 python -m benchmarks.pool /tmp/nexus-pool-32 --w
 Install the pins in `benchmarks/requirements.txt` for plotting and summary generation. Run `python -m benchmarks.calibrate /tmp/nexus-hash-cost.csv` outside the timed trials to measure raw compute cost. Run `python -m benchmarks.summarize /tmp/nexus-results` to verify raw counts and generate configuration summaries. Run `python -m benchmarks.plot /tmp/nexus-results /tmp/nexus-charts` to recreate the figures from the full default matrix and publisher experiment.
 
 For the independent recovery samples, start only PostgreSQL, ElasticMQ, and DynamoDB with the base Compose file in a separate `nexus-bench-*` project. Create and migrate a database called `nexus_test`, set `NEXUS_TEST_DATABASE_URL` and the two loopback test endpoint variables to the project's alternate ports, and run `python -m benchmarks.recovery /tmp/nexus-recovery --trials 3`. The first trial runs full regressions with coverage. Subsequent trials repeat the real process kill and DynamoDB service stop/restart, keeping every timing and test log.
+
+
+For the standalone duplicate and retry experiment, start a new isolated benchmark project as above, then run `python -m benchmarks.run /tmp/nexus-fault-results --fault-only --fault-trials 3`. This creates a separate source queue for each repetition and captures queue depth while duplicates drain. The benchmark defaults to a 95-second observation limit. To reproduce the before and after comparison, build the appropriate checkout's application image before each series and use separate projects. The production task API does not expose the benchmark fault or CPU profiles.
+
+The [published report](REPORT.md) links to the retained compressed CSV files, trial summaries, response to the host interruption, and figures under `results/2026-12-01`.

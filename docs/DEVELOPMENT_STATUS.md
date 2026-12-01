@@ -16,8 +16,7 @@ The earlier five-process demonstration and container recreation experiment are h
 
 ## Remaining roadmap
 
-1. Day 6 evaluation. Benchmark one, two and multiple workers. Record throughput, latency percentiles, retry and recovery timing, concurrent correctness, hardware and methodology. Improve runtime coverage.
-2. Day 7 portfolio. Document architecture, API, quickstart, decisions, failure guarantees and measured results. Prepare interview explanations and evidence-based résumé bullets.
+1. Day 7 portfolio. Document architecture, API, quickstart, decisions, failure guarantees and measured results. Prepare interview explanations and evidence-based résumé bullets.
 
 ## Baseline limitations
 
@@ -84,3 +83,11 @@ The local stack runs on one host, its named volumes provide persistence without 
 ## Day 6 performance evaluation
 
 The benchmark harness uses an isolated Compose overlay, repeated bursts, correctness checks, SQL stage timestamps, PostgreSQL activity sampling, and Docker CPU and memory samples. A pilot verified the unchanged one-round task and a bounded benchmark-only chained SHA-256 profile. The full matrix and publisher counterfactuals are measured separately from the fault and regression runs.
+
+### Measured Day 6 results
+
+The complete [performance report](../benchmarks/REPORT.md) retains 66 trials, 19,800 measured job results, 39,600 audit outbox events, the raw timestamps and resource samples, and four figures. Trials used an isolated local Compose stack and varied workers from 1 to 8 and HTTP concurrency from 4 to 32. One-round SHA-256 exposed coordination costs. The bounded, benchmark-only CPU profile showed 38.8, 80.3, 143.8 and 157.5 jobs/s at concurrency 32 for 1, 2, 4 and 8 workers. At four workers in the short-task diagnostic, a second dispatch publisher improved median throughput from 147.5 to 269.0 jobs/s with substantial trial variation. A second audit publisher reduced median trial audit p95 from 6.673 to 4.153 s. An API pool cap experiment increased throughput in its tested block, while API tail latencies overlapped. Publisher and pool defaults were retained.
+
+One trial overlapped a host suspend. Its measurements remain in the dataset and are explicitly labeled in the report. Follow-up duplication experiments identified a second visibility interval for some terminal duplicates. A change to recognize a committed terminal status after a skipped claim reduced median drain from 60.77 to 30.77 s across three trials per version. Each trial verified 20 job results after injecting 40 additional copies and observed zero dead letters. The new PostgreSQL integration cases hold the row lock on both failed and succeeded jobs and verify the terminal outcome without execution.
+
+Final checks passed **128 tests**, with 97% overall and 90% runtime statement coverage, plus Ruff, `pip check`, and Alembic schema checks at `0004`. Repeated real fault trials measured 30.05–30.22 s worker crash recovery and 3.46–4.54 s DynamoDB recovery for six audit events. The final post-change regression observed 30.17 s and 3.45 s respectively. The benchmark and recovery projects were stopped with their volumes retained. These are single-host burst and fault observations. Longer steady-state campaigns and external clients are necessary before claiming production capacity.

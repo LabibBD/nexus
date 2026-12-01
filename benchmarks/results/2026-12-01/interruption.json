@@ -1,0 +1,8 @@
+{
+  "affected_trial": "19-1",
+  "cause": "Host kernel reported an s2idle suspend and subsequent resume",
+  "suspend_entered_utc": "2026-12-01T13:00:22Z",
+  "suspend_exited_utc": "2026-12-01T13:10:48Z",
+  "evidence": "Linux boot journal PM suspend entry and exit, translated from UTC+08:00",
+  "interpretation": "Job completions preceded suspension. Audit drain straddled it. The complete trial remains in the raw data and plots."
+}

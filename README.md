@@ -26,4 +26,8 @@ Start the optional local Prometheus service with `docker compose --profile monit
 
 Use Python 3.12 and see [AGENTS.md](AGENTS.md) for isolated test configuration. For a version-pinned Linux test environment, install `requirements/dev.txt` and then install the project with `python -m pip install --no-deps --no-build-isolation -e .`. For host-only integration services, start `db sqs dynamodb` explicitly. [GitHub Actions](.github/workflows/ci.yml) documents the isolated database setup and executes lint, unit, integration, coverage, and image verification jobs. For the full container pipeline, `python scripts/verify_compose.py --workers 2` submits jobs through the running API and checks their results and audit history. Use an isolated project name starting with `nexus-test-` for the optional `--exercise-audit-recovery` scenario, which temporarily stops that project's DynamoDB. Add `--exercise-queue-recovery` to recreate its broker with work waiting.
 
+## Performance evaluation
+
+The [Day 6 report](benchmarks/REPORT.md) includes the worker and publisher scaling results, connection-pool controls, raw data, performance figures, and fault recovery measurements. The [benchmark guide](benchmarks/README.md) documents the isolated Docker Compose experiments.
+
 See [development status](docs/DEVELOPMENT_STATUS.md) for milestones, measured results, and limitations, and the [AWS deployment evaluation](infrastructure/AWS_DEPLOYMENT.md) for the proposed Terraform architecture.
