@@ -1428,6 +1428,7 @@ def test_audit_publisher_recovers_from_real_dynamodb_outage(
     repository, engine, reliability_queues, tmp_path
 ):
     from contextlib import ExitStack
+    from urllib.parse import urlsplit
 
     from nexus.repositories.dynamodb import (
         DynamoDBExecutionEventRepository,
@@ -1436,7 +1437,7 @@ def test_audit_publisher_recovers_from_real_dynamodb_outage(
     from nexus.services.worker import hash_job
 
     endpoint = os.environ.get("NEXUS_TEST_DYNAMODB_ENDPOINT_URL")
-    if endpoint not in {"http://127.0.0.1:8000", "http://localhost:8000"}:
+    if not endpoint or urlsplit(endpoint).hostname not in {"127.0.0.1", "localhost"}:
         pytest.fail("Outage experiment requires the local Compose DynamoDB endpoint")
 
     name, _, _, _ = reliability_queues

@@ -4,7 +4,7 @@ NEXUS is a distributed SHA-256 task processor. FastAPI submits jobs to PostgreSQ
 
 ## Local quickstart
 
-Use Docker Engine with Docker Compose v2.20 or later and access to Docker Hub and PyPI for the first build. From a fresh clone:
+Use Docker Engine with a recent Docker Compose that supports `up --wait`. The first build needs access to Docker Hub and PyPI. From a fresh clone:
 
 ```sh
 docker compose up -d --build --wait
@@ -24,6 +24,6 @@ Start the optional local Prometheus service with `docker compose --profile monit
 
 ## Development
 
-Use Python 3.12 and see [AGENTS.md](AGENTS.md) for isolated test configuration. For host-only integration services, start `db sqs dynamodb` explicitly. For the full container pipeline, `python scripts/verify_compose.py --workers 2` submits jobs through the running API and checks their results and audit history. Use an isolated project name starting with `nexus-test-` for the optional `--exercise-audit-recovery` scenario, which temporarily stops that project's DynamoDB. Add `--exercise-queue-recovery` to recreate its broker with work waiting.
+Use Python 3.12 and see [AGENTS.md](AGENTS.md) for isolated test configuration. For a version-pinned Linux test environment, install `requirements/dev.txt` and then install the project with `python -m pip install --no-deps --no-build-isolation -e .`. For host-only integration services, start `db sqs dynamodb` explicitly. [GitHub Actions](.github/workflows/ci.yml) documents the isolated database setup and executes lint, unit, integration, coverage, and image verification jobs. For the full container pipeline, `python scripts/verify_compose.py --workers 2` submits jobs through the running API and checks their results and audit history. Use an isolated project name starting with `nexus-test-` for the optional `--exercise-audit-recovery` scenario, which temporarily stops that project's DynamoDB. Add `--exercise-queue-recovery` to recreate its broker with work waiting.
 
-See [development status](docs/DEVELOPMENT_STATUS.md) for milestones, measured results, and limitations.
+See [development status](docs/DEVELOPMENT_STATUS.md) for milestones, measured results, and limitations, and the [AWS deployment evaluation](infrastructure/AWS_DEPLOYMENT.md) for the proposed Terraform architecture.

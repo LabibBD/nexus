@@ -6,6 +6,8 @@ from sqlalchemy.orm import Session, sessionmaker
 
 
 def configured_database_url() -> str | None:
+    if url := os.environ.get("NEXUS_DATABASE_URL"):
+        return url
     if host := os.environ.get("NEXUS_DB_HOST"):
         return URL.create(
             "postgresql+psycopg",
@@ -14,7 +16,7 @@ def configured_database_url() -> str | None:
             host=host,
             database=os.environ.get("NEXUS_DB_NAME", "nexus"),
         ).render_as_string(hide_password=False)
-    return os.environ.get("NEXUS_DATABASE_URL")
+    return None
 
 
 def build_engine(database_url: str) -> Engine:

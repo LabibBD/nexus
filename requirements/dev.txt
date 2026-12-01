@@ -1,0 +1,13 @@
+# Python 3.12 test and tooling lock for Linux.
+-r runtime.txt
+coverage==7.18.0
+httpcore2==2.17.0
+httpx2==2.17.0
+iniconfig==2.3.1
+packaging==26.4
+pluggy==1.7.0
+Pygments==2.21.0
+pytest==9.2.0
+pytest-cov==7.1.0
+ruff==0.17.6
+truststore==0.10.5

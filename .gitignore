@@ -20,3 +20,7 @@ htmlcov/
 *.tfstate.*
 *.tfvars
 data/
+
+.coverage.*
+/coverage.xml
+/pytest-results.xml

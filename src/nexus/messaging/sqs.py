@@ -5,16 +5,13 @@ from uuid import UUID
 import boto3
 from botocore.config import Config
 
+from nexus.local_endpoints import is_local_endpoint
 from nexus.messaging.messages import encode_job_message
 from nexus.messaging.queue import Delivery
 
 
 def create_local_sqs_client(endpoint_url: str) -> Any:
-    if endpoint_url not in {
-        "http://sqs:9324",
-        "http://127.0.0.1:9324",
-        "http://localhost:9324",
-    }:
+    if not is_local_endpoint(endpoint_url, "sqs", 9324):
         raise ValueError("Only local SQS endpoints are supported")
 
     return boto3.client(

@@ -8,14 +8,11 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 
 from nexus.domain.events import EventPage, EventType, ExecutionEvent
+from nexus.local_endpoints import is_local_endpoint
 
 
 def create_local_dynamodb_resource(endpoint_url: str) -> Any:
-    if endpoint_url not in {
-        "http://dynamodb:8000",
-        "http://127.0.0.1:8000",
-        "http://localhost:8000",
-    }:
+    if not is_local_endpoint(endpoint_url, "dynamodb", 8000):
         raise ValueError("Only local DynamoDB endpoints are supported")
 
     return boto3.resource(

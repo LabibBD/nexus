@@ -16,9 +16,8 @@ The earlier five-process demonstration and container recreation experiment are h
 
 ## Remaining roadmap
 
-1. Day 5 infrastructure. Containerize runtimes, complete Compose orchestration and initialization, add health checks and GitHub Actions, and improve dependency reproducibility and observability.
-2. Day 6 evaluation. Benchmark one, two and multiple workers. Record throughput, latency percentiles, retry and recovery timing, concurrent correctness, hardware and methodology. Improve runtime coverage.
-3. Day 7 portfolio. Document architecture, API, quickstart, decisions, failure guarantees and measured results. Prepare interview explanations and evidence-based résumé bullets.
+1. Day 6 evaluation. Benchmark one, two and multiple workers. Record throughput, latency percentiles, retry and recovery timing, concurrent correctness, hardware and methodology. Improve runtime coverage.
+2. Day 7 portfolio. Document architecture, API, quickstart, decisions, failure guarantees and measured results. Prepare interview explanations and evidence-based résumé bullets.
 
 ## Baseline limitations
 
@@ -71,3 +70,13 @@ A fresh deployment without an environment file passed with three worker replicas
 The API emits JSON request logs and exposes request counts and latency histograms by method, route template and status. Runtime JSON logs carry role, host and outcome, with identifiers available in logs for dispatch and audit delivery. Worker audit identities distinguish container replicas. Runtime metrics expose iteration counts by outcome, iteration latency and dependency initialization failures. Job IDs and raw URL paths stay out of metric labels. Worker iteration duration includes long polling and cannot be used as job execution latency. The optional Prometheus profile uses Compose DNS to discover each runtime replica, with no Docker socket or public runtime exporter bindings.
 
 All 41 unit tests passed at this checkpoint. The real three-replica deployment emitted structured API logs and the expected published, completed and delivered counters on another six-job run. Prometheus reported all six scrape targets up, including the API, two publishers and three workers. Metrics and monitoring storage are local and ephemeral. Throughput benchmarks and backlog alerting remain future work.
+
+### CI, dependency locks and final Day 5 verification
+
+The workflow separates lint and unit tests, integration with an isolated migrated `nexus_test` database, and container build and fault smoke tests. It collects JUnit and coverage XML, uses read-only repository permissions, and pins GitHub Actions by commit. The Docker build and CI install exact Linux Python runtime and development versions, with explicit declarations for directly used dotenv, Botocore, Prometheus and test tooling. The lock files pin versions, not package hashes. Local `actionlint` passed and the GitHub Python distribution manifest confirms the pinned Python release for Ubuntu 24.04 x64. The hosted workflow has yet to run.
+
+A clean Python 3.12.16 environment installed the pinned dependencies and passed `pip check`, Ruff, 50 unit tests, and the 122-test regression run against isolated Compose service containers. Alembic migrated the new test database to `0004` and found no schema drift. Full-suite statement coverage was **97% overall** and **90% for the processing runtime**. The separate container smoke run exercised the API entry point outside pytest coverage.
+
+With the final image, an empty Compose project booted without an environment file and used the default two workers. It verified six submitted job results, twelve audit events, structured logs and runtime counters, with the broker recreation and audit cold-start exercises enabled. On Compose stop, Uvicorn logged completion of its application shutdown and both workers and both publishers exited cleanly. The verification projects were stopped with their volumes retained.
+
+The local stack runs on one host, its named volumes provide persistence without redundancy, and Docker health status signals a problem without automatically restarting an unhealthy process. Runtime heartbeats reflect recent successful iterations, so an idle role may first detect a downstream outage when it needs that dependency. The optional monitoring profile has no durable metrics retention or alert rules. See the [AWS deployment evaluation](../infrastructure/AWS_DEPLOYMENT.md) for a potential ECS, RDS, SQS and DynamoDB design and its Terraform ownership boundaries. The evaluation used documentation only, and no cloud resources were provisioned.
