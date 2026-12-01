@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from uuid import UUID
 
 from sqlalchemy import select
@@ -6,6 +7,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from nexus.db.models import JobRow, OutboxRow
 from nexus.domain.jobs import Job, JobStatus, TaskType
+from nexus.repositories.jobs import ExecutionOutcome
 
 
 class PostgresJobRepository:
@@ -83,3 +85,42 @@ class PostgresJobRepository:
         with self._sessions() as session:
             rows = session.scalars(statement).all()
             return [self._to_domain(row) for row in rows]
+
+    def execute_pending(
+        self,
+        job_id: UUID,
+        execute: Callable[[Job], str],
+    ) -> ExecutionOutcome:
+        statement = select(JobRow).where(JobRow.id == job_id).with_for_update(skip_locked=True)
+
+        with self._sessions.begin() as session:
+            row = session.scalars(statement).first()
+
+            if row is None:
+                return ExecutionOutcome.RETRY
+
+            if row.status in (
+                JobStatus.SUCCEEDED.value,
+                JobStatus.FAILED.value,
+            ):
+                return ExecutionOutcome.ALREADY_TERMINAL
+
+            if row.status != JobStatus.PENDING.value:
+                return ExecutionOutcome.RETRY
+
+            running = self._to_domain(row).start()
+
+            row.status = running.status.value
+            row.updated_at = running.updated_at
+
+            session.flush()
+
+            result = execute(running)
+            completed = running.succeed(result)
+
+            row.status = completed.status.value
+            row.updated_at = completed.updated_at
+            row.result = completed.result
+            row.error = completed.error
+
+            return ExecutionOutcome.COMPLETED

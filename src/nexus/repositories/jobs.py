@@ -1,3 +1,5 @@
+from collections.abc import Callable
+from enum import StrEnum
 from threading import Lock
 from typing import Protocol
 from uuid import UUID
@@ -36,3 +38,17 @@ class InMemoryJobRepository:
         jobs.sort(key=lambda job: (job.created_at, job.id))
 
         return jobs[offset : offset + limit]
+
+
+class ExecutionOutcome(StrEnum):
+    COMPLETED = "completed"
+    ALREADY_TERMINAL = "already_terminal"
+    RETRY = "retry"
+
+
+class JobExecutionRepository(Protocol):
+    def execute_pending(
+        self,
+        job_id: UUID,
+        execute: Callable[[Job], str],
+    ) -> ExecutionOutcome: ...

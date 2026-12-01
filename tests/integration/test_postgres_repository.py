@@ -419,3 +419,303 @@ def test_concurrent_publishers_skip_locked_rows(
     queue_b.publish.assert_called_once_with(ordered[1].id)
 
     assert publisher_a.publish_one() is None
+
+
+@pytest.fixture
+def worker_queue():
+    from nexus.messaging.sqs import (
+        SQSJobQueue,
+        create_local_sqs_client,
+    )
+
+    endpoint = os.environ.get("NEXUS_TEST_SQS_ENDPOINT_URL")
+
+    if not endpoint:
+        pytest.skip("SQS test endpoint not configured")
+
+    client = create_local_sqs_client(endpoint)
+    queue_url = None
+
+    try:
+        queue_url = client.create_queue(QueueName=f"nexus-worker-{uuid4().hex}")["QueueUrl"]
+
+        yield SQSJobQueue(client, queue_url)
+
+    finally:
+        try:
+            if queue_url is not None:
+                client.delete_queue(QueueUrl=queue_url)
+        finally:
+            client.close()
+
+
+def test_worker_idle(repository):
+    from unittest.mock import Mock
+
+    from nexus.services.worker import Worker
+
+    queue = Mock()
+    queue.receive.return_value = None
+
+    assert Worker(repository, queue).run_once() is None
+    queue.acknowledge.assert_not_called()
+
+
+def test_worker_invalid_message(repository):
+    from unittest.mock import Mock
+
+    from nexus.messaging.queue import Delivery
+    from nexus.repositories.jobs import ExecutionOutcome
+    from nexus.services.worker import Worker
+
+    queue = Mock()
+    queue.receive.return_value = Delivery("message", "receipt", "invalid JSON")
+
+    outcome = Worker(repository, queue).run_once()
+
+    assert outcome == ExecutionOutcome.RETRY
+    queue.acknowledge.assert_not_called()
+
+
+def test_worker_missing_job(repository):
+    from unittest.mock import Mock
+
+    from nexus.messaging.messages import encode_job_message
+    from nexus.messaging.queue import Delivery
+    from nexus.repositories.jobs import ExecutionOutcome
+    from nexus.services.worker import Worker
+
+    queue = Mock()
+    queue.receive.return_value = Delivery(
+        "message",
+        "receipt",
+        encode_job_message(uuid4()),
+    )
+
+    outcome = Worker(repository, queue).run_once()
+
+    assert outcome == ExecutionOutcome.RETRY
+    queue.acknowledge.assert_not_called()
+
+
+def test_worker_end_to_end_and_duplicate(
+    repository,
+    engine,
+    worker_queue,
+):
+    from unittest.mock import Mock
+
+    from nexus.repositories.jobs import ExecutionOutcome
+    from nexus.services.publisher import OutboxPublisher
+    from nexus.services.worker import Worker, hash_job
+
+    job = Job.submit(TaskType.SHA256, "hello")
+    repository.add(job)
+
+    publisher = OutboxPublisher(
+        build_session_factory(engine),
+        worker_queue,
+    )
+
+    assert publisher.publish_one() == job.id
+
+    # Simulate duplicate publication.
+    worker_queue.publish(job.id)
+
+    execute = Mock(side_effect=hash_job)
+
+    worker = Worker(repository, worker_queue, execute)
+
+    assert worker.run_once(wait_seconds=2) == ExecutionOutcome.COMPLETED
+
+    completed = repository.get(job.id)
+
+    assert completed is not None
+    assert completed.status == JobStatus.SUCCEEDED
+    assert completed.result == ("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+
+    assert worker.run_once(wait_seconds=2) == ExecutionOutcome.ALREADY_TERMINAL
+
+    assert execute.call_count == 1
+    assert repository.get(job.id) == completed
+
+    assert worker_queue.receive(wait_seconds=1) is None
+
+
+def test_worker_execution_failure_rolls_back(
+    repository,
+):
+    from unittest.mock import Mock
+
+    from nexus.messaging.messages import encode_job_message
+    from nexus.messaging.queue import Delivery
+    from nexus.repositories.jobs import ExecutionOutcome
+    from nexus.services.worker import Worker, hash_job
+
+    job = Job.submit(TaskType.SHA256, "retry")
+    repository.add(job)
+
+    queue = Mock()
+    queue.receive.return_value = Delivery(
+        "message",
+        "receipt",
+        encode_job_message(job.id),
+    )
+
+    execute = Mock(side_effect=RuntimeError("Injected execution failure"))
+
+    worker = Worker(repository, queue, execute)
+
+    with pytest.raises(RuntimeError, match="Injected execution failure"):
+        worker.run_once()
+
+    assert repository.get(job.id) == job
+    queue.acknowledge.assert_not_called()
+
+    execute.side_effect = hash_job
+
+    assert worker.run_once() == ExecutionOutcome.COMPLETED
+
+    queue.acknowledge.assert_called_once()
+
+
+def test_concurrent_execution_claim(
+    repository,
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from unittest.mock import Mock
+
+    from nexus.repositories.jobs import ExecutionOutcome
+    from nexus.services.worker import hash_job
+
+    job = Job.submit(TaskType.SHA256, "concurrent")
+    repository.add(job)
+
+    entered = Event()
+    release = Event()
+
+    def delayed_execute(running):
+        assert running.status == JobStatus.RUNNING
+
+        entered.set()
+
+        if not release.wait(timeout=10):
+            raise TimeoutError("Worker synchronization failed")
+
+        return hash_job(running)
+
+    competing_execute = Mock()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(
+            repository.execute_pending,
+            job.id,
+            delayed_execute,
+        )
+
+        try:
+            assert entered.wait(timeout=5)
+
+            second = executor.submit(
+                repository.execute_pending,
+                job.id,
+                competing_execute,
+            )
+
+            assert second.result(timeout=5) == ExecutionOutcome.RETRY
+
+        finally:
+            release.set()
+
+        assert first.result(timeout=5) == ExecutionOutcome.COMPLETED
+
+    competing_execute.assert_not_called()
+
+    assert (
+        repository.execute_pending(job.id, competing_execute) == ExecutionOutcome.ALREADY_TERMINAL
+    )
+
+    competing_execute.assert_not_called()
+
+
+def test_worker_acknowledgement_failure(
+    repository,
+):
+    from unittest.mock import Mock
+
+    from nexus.messaging.messages import encode_job_message
+    from nexus.messaging.queue import Delivery
+    from nexus.repositories.jobs import ExecutionOutcome
+    from nexus.services.worker import Worker, hash_job
+
+    job = Job.submit(TaskType.SHA256, "ack failure")
+    repository.add(job)
+
+    queue = Mock()
+    queue.receive.return_value = Delivery(
+        "message",
+        "first-receipt",
+        encode_job_message(job.id),
+    )
+
+    queue.acknowledge.side_effect = RuntimeError("Acknowledgement failed")
+
+    execute = Mock(side_effect=hash_job)
+    worker = Worker(repository, queue, execute)
+
+    with pytest.raises(RuntimeError, match="Acknowledgement failed"):
+        worker.run_once()
+
+    completed = repository.get(job.id)
+
+    assert completed is not None
+    assert completed.status == JobStatus.SUCCEEDED
+
+    redelivery = Delivery(
+        "message",
+        "second-receipt",
+        encode_job_message(job.id),
+    )
+
+    queue.receive.return_value = redelivery
+    queue.acknowledge.side_effect = None
+
+    assert worker.run_once() == ExecutionOutcome.ALREADY_TERMINAL
+
+    assert execute.call_count == 1
+    assert repository.get(job.id) == completed
+
+    queue.acknowledge.assert_called_with(redelivery)
+
+
+def test_existing_running_job_deferred(repository):
+    from unittest.mock import Mock
+
+    from nexus.repositories.jobs import ExecutionOutcome
+
+    job = Job.submit(TaskType.SHA256, "running").start()
+    repository.add(job)
+
+    execute = Mock()
+
+    assert repository.execute_pending(job.id, execute) == ExecutionOutcome.RETRY
+
+    execute.assert_not_called()
+
+
+def test_failed_job_not_reexecuted(repository):
+    from unittest.mock import Mock
+
+    from nexus.repositories.jobs import ExecutionOutcome
+
+    job = Job.submit(TaskType.SHA256, "failed").start().fail("permanent failure")
+
+    repository.add(job)
+
+    execute = Mock()
+
+    assert repository.execute_pending(job.id, execute) == ExecutionOutcome.ALREADY_TERMINAL
+
+    execute.assert_not_called()
+    assert repository.get(job.id) == job
