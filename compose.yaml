@@ -22,5 +22,11 @@ services:
       timeout: 3s
       retries: 10
 
+  sqs:
+    image: softwaremill/elasticmq-native:1.7.1
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9324:9324"
+
 volumes:
   postgres_data:
