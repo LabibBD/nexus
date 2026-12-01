@@ -1,0 +1,17 @@
+services:
+  api:
+    environment:
+      PGAPPNAME: nexus_api
+  publisher:
+    environment:
+      PGAPPNAME: nexus_dispatch
+  audit-publisher:
+    environment:
+      PGAPPNAME: nexus_audit
+  worker:
+    environment:
+      PGAPPNAME: nexus_worker
+      NEXUS_BENCH_ROUNDS: ${NEXUS_BENCH_ROUNDS:-1}
+    command: ["python", "/benchmark/worker.py"]
+    volumes:
+      - ./benchmarks/worker.py:/benchmark/worker.py:ro
