@@ -28,5 +28,16 @@ services:
     ports:
       - "127.0.0.1:9324:9324"
 
+  dynamodb:
+    image: amazon/dynamodb-local:2.6.0
+    command: "-jar DynamoDBLocal.jar -sharedDb -dbPath ./data"
+    working_dir: /home/dynamodblocal
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - dynamodb_data:/home/dynamodblocal/data
+
 volumes:
   postgres_data:
+  dynamodb_data:
