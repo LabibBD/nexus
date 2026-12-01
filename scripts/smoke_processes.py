@@ -7,10 +7,19 @@ import sys
 import time
 from contextlib import ExitStack, contextmanager
 from urllib.request import ProxyHandler, Request, build_opener
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from dotenv import dotenv_values
+from sqlalchemy import func, select
 from sqlalchemy.engine import make_url
+
+from nexus.db.models import AuditOutboxRow
+from nexus.db.session import build_engine
+from nexus.repositories.dynamodb import (
+    DynamoDBExecutionEventRepository,
+    create_local_dynamodb_resource,
+    ensure_event_table,
+)
 
 
 @contextmanager
@@ -46,6 +55,77 @@ def check_alive(processes):
     for process in processes:
         if process.poll() is not None:
             raise RuntimeError(f"Process {process.pid} exited unexpectedly")
+
+
+def verify_audit(env, expected, processes):
+    resource = create_local_dynamodb_resource(env["NEXUS_DYNAMODB_ENDPOINT_URL"])
+
+    engine = build_engine(env["NEXUS_DATABASE_URL"])
+
+    try:
+        table = ensure_event_table(
+            resource,
+            env["NEXUS_DYNAMODB_TABLE_NAME"],
+        )
+
+        repository = DynamoDBExecutionEventRepository(table)
+
+        job_ids = [UUID(job_id) for job_id in expected]
+        deadline = time.monotonic() + 60
+
+        while True:
+            check_alive(processes)
+
+            verified = 0
+
+            for job_id in job_ids:
+                events = repository.list_events(job_id).events
+
+                assert len(events) <= 2
+
+                if len(events) != 2:
+                    continue
+
+                assert [event.event_type.value for event in events] == ["started", "completed"]
+
+                assert all(event.attempt == 1 for event in events)
+
+                assert events[0].worker_id == events[1].worker_id
+
+                verified += 1
+
+            with engine.connect() as connection:
+                delivered = connection.execute(
+                    select(func.count())
+                    .select_from(AuditOutboxRow)
+                    .where(
+                        AuditOutboxRow.job_id.in_(job_ids),
+                        AuditOutboxRow.delivered_at.is_not(None),
+                    )
+                ).scalar_one()
+
+            if verified == len(job_ids) and delivered == 2 * len(job_ids):
+                break
+
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Audit delivery incomplete: {verified} jobs, {delivered} delivered events"
+                )
+
+            time.sleep(0.25)
+
+        print(
+            f"{verified}/{len(job_ids)} AUDIT HISTORIES VERIFIED",
+            flush=True,
+        )
+        print(
+            f"{delivered} DYNAMODB EVENTS DELIVERED",
+            flush=True,
+        )
+
+    finally:
+        resource.meta.client.close()
+        engine.dispose()
 
 
 def main():
@@ -128,7 +208,7 @@ def main():
 
         processes = [api]
 
-        for role in ("worker", "worker", "publisher"):
+        for role in ("worker", "worker", "publisher", "audit-publisher"):
             process = stack.enter_context(
                 start_process(
                     "nexus.runtime",
@@ -170,6 +250,7 @@ def main():
         check_alive(processes)
 
         print("12/12 COMPUTATIONAL RESULTS VERIFIED")
+        verify_audit(env, expected, processes)
         print("INDEPENDENT PROCESS PIPELINE VERIFIED")
 
     print("ALL APPLICATION PROCESSES STOPPED")

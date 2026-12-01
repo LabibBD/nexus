@@ -9,7 +9,13 @@ from sqlalchemy import text
 
 from nexus.db.session import build_engine, build_session_factory
 from nexus.messaging.sqs import SQSJobQueue, create_local_sqs_client
+from nexus.repositories.dynamodb import (
+    DynamoDBExecutionEventRepository,
+    create_local_dynamodb_resource,
+    ensure_event_table,
+)
 from nexus.repositories.postgres import PostgresJobRepository
+from nexus.services.audit_publisher import AuditPublisher
 from nexus.services.publisher import OutboxPublisher
 from nexus.services.worker import Worker
 
@@ -18,14 +24,17 @@ logger = logging.getLogger(__name__)
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="NEXUS distributed processing runtime")
-    parser.add_argument("role", choices=["publisher", "worker"])
+
+    parser.add_argument(
+        "role",
+        choices=["publisher", "worker", "audit-publisher"],
+    )
+
     args = parser.parse_args()
 
     load_dotenv()
 
     database_url = os.environ["NEXUS_DATABASE_URL"]
-    endpoint = os.environ["NEXUS_SQS_ENDPOINT_URL"]
-    queue_name = os.environ.get("NEXUS_SQS_QUEUE_NAME", "nexus-jobs")
 
     logging.basicConfig(
         level=logging.INFO,
@@ -45,39 +54,64 @@ def main() -> None:
 
     try:
         with engine.connect() as connection:
-            connection.execute(text("SELECT 1 FROM jobs LIMIT 0"))
-            connection.execute(text("SELECT 1 FROM outbox LIMIT 0"))
+            for table in ("jobs", "outbox", "audit_outbox"):
+                connection.execute(text(f"SELECT 1 FROM {table} LIMIT 0"))
 
-        client = create_local_sqs_client(endpoint)
-
-        queue_url = client.create_queue(
-            QueueName=queue_name,
-            Attributes={"VisibilityTimeout": "30"},
-        )["QueueUrl"]
-
-        queue = SQSJobQueue(client, queue_url)
         sessions = build_session_factory(engine)
 
-        logger.info(
-            "%s started on queue %s",
-            args.role,
-            queue_name,
-        )
+        if args.role == "audit-publisher":
+            resource = create_local_dynamodb_resource(os.environ["NEXUS_DYNAMODB_ENDPOINT_URL"])
 
-        if args.role == "publisher":
-            publisher = OutboxPublisher(sessions, queue)
+            client = resource.meta.client
 
-            def run_once():
-                return publisher.publish_one()
-
-        else:
-            worker = Worker(
-                PostgresJobRepository(sessions),
-                queue,
+            table_name = os.environ.get(
+                "NEXUS_DYNAMODB_TABLE_NAME",
+                "nexus-execution-events",
             )
 
-            def run_once():
-                return worker.run_once(wait_seconds=2)
+            table = ensure_event_table(resource, table_name)
+
+            audit = AuditPublisher(
+                sessions,
+                DynamoDBExecutionEventRepository(table),
+            )
+
+            run_once = audit.publish_one
+
+            logger.info(
+                "audit-publisher started on table %s",
+                table_name,
+            )
+
+        else:
+            endpoint = os.environ["NEXUS_SQS_ENDPOINT_URL"]
+
+            queue_name = os.environ.get("NEXUS_SQS_QUEUE_NAME", "nexus-jobs")
+
+            client = create_local_sqs_client(endpoint)
+
+            queue_url = client.create_queue(
+                QueueName=queue_name,
+                Attributes={"VisibilityTimeout": "30"},
+            )["QueueUrl"]
+
+            queue = SQSJobQueue(client, queue_url)
+
+            if args.role == "publisher":
+                publisher = OutboxPublisher(sessions, queue)
+                run_once = publisher.publish_one
+
+            else:
+                worker = Worker(PostgresJobRepository(sessions), queue)
+
+                def run_once():
+                    return worker.run_once(wait_seconds=2)
+
+            logger.info(
+                "%s started on queue %s",
+                args.role,
+                queue_name,
+            )
 
         while not stop.is_set():
             try:
@@ -100,6 +134,7 @@ def main() -> None:
             client.close()
 
         engine.dispose()
+
         logger.info("%s stopped", args.role)
 
 
