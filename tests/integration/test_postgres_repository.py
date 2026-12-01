@@ -1,4 +1,9 @@
 import os
+import signal
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
 from dataclasses import replace
 from uuid import uuid4
 
@@ -1302,3 +1307,114 @@ def test_reconcile_cli_previews_and_replays_real_dead_letter(
     assert "outcome=pending action=replayed" in caplog.text
     assert dead.receive(wait_seconds=0) is None
     assert Worker(repository, source).run_once(wait_seconds=2) == "completed"
+
+
+@contextmanager
+def runtime_process(env, log, *args):
+    with log.open("w") as output:
+        process = subprocess.Popen(
+            [sys.executable, *args], env=env, stdout=output, stderr=subprocess.STDOUT
+        )
+        try:
+            yield process
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            try:
+                process.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+
+
+def wait_for_process(process, log, condition, description, *, timeout=15):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        assert process.poll() is None, log.read_text()
+        if condition():
+            return
+        time.sleep(0.05)
+    pytest.fail(f"Timed out waiting for {description}\n{log.read_text()}")
+
+
+def test_worker_sigkill_rolls_back_and_recovers_original_delivery(
+    repository, engine, reliability_queues, tmp_path
+):
+    from nexus.messaging.sqs import SQSJobQueue
+    from nexus.services.worker import hash_job
+
+    name, client, source_url, _ = reliability_queues
+    queue = SQSJobQueue(client, source_url)
+    env = {
+        **os.environ,
+        "NEXUS_DATABASE_URL": os.environ["NEXUS_TEST_DATABASE_URL"],
+        "NEXUS_SQS_ENDPOINT_URL": os.environ["NEXUS_TEST_SQS_ENDPOINT_URL"],
+        "NEXUS_SQS_QUEUE_NAME": name,
+        "NEXUS_TEST_CRASH_MARKER": str(tmp_path / "computed"),
+    }
+    # Pause after computation inside the production transaction but before commit.
+    crash_worker = """
+import os
+import sys
+from functools import partial
+from pathlib import Path
+from threading import Event
+
+from nexus import runtime
+from nexus.services.worker import Worker, hash_job
+
+def execute(job):
+    result = hash_job(job)
+    Path(os.environ["NEXUS_TEST_CRASH_MARKER"]).touch()
+    Event().wait()
+    return result
+
+runtime.Worker = partial(Worker, execute=execute)
+sys.argv = ["nexus.runtime", "worker"]
+runtime.main()
+"""
+    job = Job.submit(TaskType.SHA256, "crash after computation")
+    repository.add(job)
+    crash_log = tmp_path / "crash-worker.log"
+    with runtime_process(env, crash_log, "-c", crash_worker) as process:
+        queue.publish(job.id)
+        wait_for_process(
+            process,
+            crash_log,
+            (tmp_path / "computed").exists,
+            "hash completion inside the uncommitted transaction",
+        )
+        killed_at = time.monotonic()
+        process.kill()
+        assert process.wait(timeout=5) == -signal.SIGKILL
+
+    assert repository.get(job.id) == job
+    assert read_retry_state(engine, job.id)["attempt_count"] == 0
+    assert read_audit_rows(engine) == []
+    assert queue.receive(wait_seconds=0) is None
+
+    recovery_log = tmp_path / "recovery-worker.log"
+    with runtime_process(env, recovery_log, "-m", "nexus.runtime", "worker") as process:
+        wait_for_process(
+            process,
+            recovery_log,
+            lambda: "outcome=completed" in recovery_log.read_text(),
+            "original delivery to commit after visibility expiry",
+            timeout=45,
+        )
+        recovery_seconds = time.monotonic() - killed_at
+        queue.publish(job.id)
+        wait_for_process(
+            process,
+            recovery_log,
+            lambda: "outcome=already_terminal" in recovery_log.read_text(),
+            "duplicate acknowledgement",
+        )
+
+    finished = repository.get(job.id)
+    assert finished.status == JobStatus.SUCCEEDED
+    assert finished.result == hash_job(job)
+    assert read_retry_state(engine, job.id)["attempt_count"] == 1
+    assert [row["event_type"] for row in read_audit_rows(engine)] == ["started", "completed"]
+    assert queue.receive(wait_seconds=0) is None
+    print(f"SIGKILL to committed result observed in worker log: {recovery_seconds:.2f}s")
