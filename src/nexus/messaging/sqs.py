@@ -1,3 +1,4 @@
+import json
 from typing import Any
 from uuid import UUID
 
@@ -33,6 +34,33 @@ def create_local_sqs_client(endpoint_url: str) -> Any:
     )
 
 
+def ensure_job_queue(
+    client: Any,
+    queue_name: str,
+    *,
+    max_receives: int = 8,
+) -> str:
+    dead_letter_url = client.create_queue(QueueName=f"{queue_name}-dlq")["QueueUrl"]
+    dead_letter_arn = client.get_queue_attributes(
+        QueueUrl=dead_letter_url,
+        AttributeNames=["QueueArn"],
+    )["Attributes"]["QueueArn"]
+    attributes = {
+        "VisibilityTimeout": "30",
+        "RedrivePolicy": json.dumps(
+            {"deadLetterTargetArn": dead_letter_arn, "maxReceiveCount": max_receives}
+        ),
+    }
+
+    try:
+        queue_url = client.get_queue_url(QueueName=queue_name)["QueueUrl"]
+    except client.exceptions.QueueDoesNotExist:
+        return client.create_queue(QueueName=queue_name, Attributes=attributes)["QueueUrl"]
+
+    client.set_queue_attributes(QueueUrl=queue_url, Attributes=attributes)
+    return queue_url
+
+
 class SQSJobQueue:
     def __init__(self, client: Any, queue_url: str) -> None:
         self._client = client
@@ -63,6 +91,13 @@ class SQSJobQueue:
             message_id=message["MessageId"],
             receipt_handle=message["ReceiptHandle"],
             body=message["Body"],
+        )
+
+    def defer(self, delivery: Delivery, seconds: int) -> None:
+        self._client.change_message_visibility(
+            QueueUrl=self._queue_url,
+            ReceiptHandle=delivery.receipt_handle,
+            VisibilityTimeout=seconds,
         )
 
     def acknowledge(self, delivery: Delivery) -> None:

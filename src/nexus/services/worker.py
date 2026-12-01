@@ -2,6 +2,8 @@ import hashlib
 import logging
 import os
 from collections.abc import Callable
+from datetime import UTC, datetime
+from math import ceil
 
 from nexus.domain.jobs import Job
 from nexus.messaging.messages import decode_job_message
@@ -58,5 +60,9 @@ class Worker:
             ExecutionOutcome.ALREADY_TERMINAL,
         ):
             self._queue.acknowledge(delivery)
+        elif (retry_at := self._repository.get_retry_at(job_id)) is not None:
+            remaining = ceil((retry_at - datetime.now(UTC)).total_seconds())
+            if remaining > 0:
+                self._queue.defer(delivery, min(remaining, 43_200))
 
         return outcome

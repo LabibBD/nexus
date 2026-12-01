@@ -1,0 +1,36 @@
+# NEXUS development status
+
+## Verified handover baseline
+
+The handover was verified on `main` at `9a00ab8` (18 commits) with Python 3.12.16 in the `nexus` Conda environment. All 91 tests passed against local PostgreSQL, ElasticMQ and DynamoDB Local with 88% statement coverage. Alembic reported `0004 (head)` and no pending schema operations. Ruff and `pip check` passed.
+
+The earlier five-process demonstration and container recreation experiment are historical results. The baseline run exercised the service adapters and transactional paths, with 0% coverage for the process entry point.
+
+## Architecture
+
+- FastAPI submits jobs and dispatch outbox rows in a single PostgreSQL transaction.
+- An independent publisher locks pending outbox rows with `FOR UPDATE SKIP LOCKED` and sends job identifiers to the SQS-compatible queue.
+- Workers process SHA-256 jobs under a PostgreSQL row lock. Terminal-state checks make redelivery safe at the commit boundary. The execution state and audit outbox events commit together.
+- PostgreSQL stores the attempt counter and retry eligibility timestamp. Classified task failures back off for two and four seconds and terminate at the third recorded attempt. Unexpected exceptions roll back the execution transaction.
+- An independent audit publisher writes stable event IDs conditionally to DynamoDB. History is eventually consistent with PostgreSQL and supports cursor pagination with strongly consistent table reads.
+
+## Remaining roadmap
+
+1. Day 4 reliability. Implement SQS visibility-based scheduling and dead-letter routing, then reconcile dead-lettered jobs with SQL. Run real worker termination and DynamoDB outage experiments. Evaluate leases against the short SHA-256 workload before adding them.
+2. Day 5 infrastructure. Containerize runtimes, complete Compose orchestration and initialization, add health checks and GitHub Actions, and improve dependency reproducibility and observability.
+3. Day 6 evaluation. Benchmark one, two and multiple workers. Record throughput, latency percentiles, retry and recovery timing, concurrent correctness, hardware and methodology. Improve runtime coverage.
+4. Day 7 portfolio. Document architecture, API, quickstart, decisions, failure guarantees and measured results. Prepare interview explanations and evidence-based résumé bullets.
+
+## Baseline limitations
+
+At handover, queue retries used the default visibility timeout and had no redrive policy. A failed send acknowledgement can cause duplicate publication. A worker crash can cause execution to repeat before a result commits. Audit history can lag while the audit publisher or DynamoDB is unavailable.
+
+## Day 4 checkpoint
+
+SQS retry scheduling and dead-letter routing are implemented and verified. The worker reads the committed retry timestamp after a retry outcome and rounds the remaining delay up to whole seconds for SQS. PostgreSQL still checks eligibility under the row lock. The follow-up SQL read preserves the execution repository's outcome interface and lets concurrent changes influence scheduling. A failed visibility call leaves the delivery unacknowledged and the SQL commit intact. Republishing a delayed copy would add another send/acknowledge failure window and create a new receive counter.
+
+Publisher and worker startup configure the source queue in place with a 30-second default visibility timeout and an eight-receive limit. This leaves room for transient deliveries beyond the three computational attempts. The broker moves repeatedly unacknowledged messages to the companion `-dlq`, including malformed bodies that the worker rejects before accessing SQL. Contention and infrastructure errors can spend queue receives while preserving the computational retry budget.
+
+All 99 tests passed with 88% statement coverage. The suite tested scheduled redelivery against PostgreSQL and ElasticMQ, poison-message routing on new and existing queues, visibility rounding, and recovery after an injected visibility failure. Ruff, dependency checks, and Alembic schema checks passed. The runtime entry point remains outside automated coverage.
+
+A valid job can remain pending after its delivery reaches the dead-letter queue. SQL reconciliation and controlled replay are the next Day 4 step, followed by worker termination and DynamoDB outage experiments. The current 30-second timeout is appropriate for the short hash operation. Longer tasks would need reassessment of visibility renewal and lock duration.

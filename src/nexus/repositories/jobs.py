@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from datetime import datetime
 from enum import StrEnum
 from threading import Lock
 from typing import Protocol
@@ -48,6 +49,8 @@ class ExecutionOutcome(StrEnum):
 
 
 class JobExecutionRepository(Protocol):
+    def get_retry_at(self, job_id: UUID) -> datetime | None: ...
+
     def execute_pending(
         self,
         job_id: UUID,

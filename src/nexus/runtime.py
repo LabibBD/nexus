@@ -8,7 +8,7 @@ from dotenv import load_dotenv
 from sqlalchemy import text
 
 from nexus.db.session import build_engine, build_session_factory
-from nexus.messaging.sqs import SQSJobQueue, create_local_sqs_client
+from nexus.messaging.sqs import SQSJobQueue, create_local_sqs_client, ensure_job_queue
 from nexus.repositories.dynamodb import (
     DynamoDBExecutionEventRepository,
     create_local_dynamodb_resource,
@@ -90,10 +90,7 @@ def main() -> None:
 
             client = create_local_sqs_client(endpoint)
 
-            queue_url = client.create_queue(
-                QueueName=queue_name,
-                Attributes={"VisibilityTimeout": "30"},
-            )["QueueUrl"]
+            queue_url = ensure_job_queue(client, queue_name)
 
             queue = SQSJobQueue(client, queue_url)
 

@@ -1115,3 +1115,55 @@ def test_unexpected_error_preserves_retry_budget(repository, engine):
     assert state["next_attempt_at"] is None
 
     assert read_audit_rows(engine) == []
+
+
+def test_worker_schedules_retry_on_real_queue(repository, engine, worker_queue):
+    from unittest.mock import Mock
+
+    from nexus.domain.retries import RetryableTaskError
+    from nexus.repositories.jobs import ExecutionOutcome
+    from nexus.services.worker import Worker, hash_job
+
+    job = Job.submit(TaskType.SHA256, "queue visibility")
+    repository.add(job)
+    worker_queue.publish(job.id)
+    execute = Mock(side_effect=[RetryableTaskError("retry once"), hash_job(job)])
+    worker = Worker(repository, worker_queue, execute)
+
+    assert worker.run_once(wait_seconds=2) == ExecutionOutcome.RETRY
+    assert read_retry_state(engine, job.id)["attempt_count"] == 1
+    assert worker.run_once(wait_seconds=0) is None
+
+    # The receive completes well before the default 30-second visibility timeout.
+    assert worker.run_once(wait_seconds=5) == ExecutionOutcome.COMPLETED
+    assert read_retry_state(engine, job.id)["attempt_count"] == 2
+    assert execute.call_count == 2
+
+
+def test_visibility_failure_preserves_committed_retry(repository, engine):
+    from unittest.mock import Mock
+
+    from nexus.domain.retries import RetryableTaskError
+    from nexus.messaging.messages import encode_job_message
+    from nexus.messaging.queue import Delivery
+    from nexus.repositories.jobs import ExecutionOutcome
+    from nexus.services.worker import Worker, hash_job
+
+    job = Job.submit(TaskType.SHA256, "visibility failure")
+    repository.add(job)
+    queue = Mock()
+    queue.receive.return_value = Delivery("message", "receipt", encode_job_message(job.id))
+    queue.defer.side_effect = RuntimeError("visibility update failed")
+    execute = Mock(side_effect=[RetryableTaskError("retry once"), hash_job(job)])
+    worker = Worker(repository, queue, execute)
+
+    with pytest.raises(RuntimeError, match="visibility update failed"):
+        worker.run_once()
+
+    assert read_retry_state(engine, job.id)["attempt_count"] == 1
+    queue.acknowledge.assert_not_called()
+    queue.defer.assert_called_once()
+
+    make_retry_due(engine, job.id)
+    assert worker.run_once() == ExecutionOutcome.COMPLETED
+    assert read_retry_state(engine, job.id)["attempt_count"] == 2

@@ -106,6 +106,11 @@ class PostgresJobRepository:
             )
         )
 
+    def get_retry_at(self, job_id: UUID) -> datetime | None:
+        statement = select(JobRow.next_attempt_at).where(JobRow.id == job_id)
+        with self._sessions() as session:
+            return session.scalar(statement)
+
     def execute_pending(
         self,
         job_id: UUID,
