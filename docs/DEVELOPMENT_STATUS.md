@@ -16,7 +16,13 @@ The earlier five-process demonstration and container recreation experiment are h
 
 ## Remaining roadmap
 
-1. Day 7 portfolio. Document architecture, API, quickstart, decisions, failure guarantees and measured results. Prepare interview explanations and evidence-based résumé bullets.
+The seven-day local engineering roadmap is complete.
+Remaining publication and deployment work includes:
+
+1. Publish the verified repository and validate hosted GitHub Actions.
+2. Evaluate live AWS deployment when explicitly authorized.
+3. Extend performance evaluation with sustained workloads and external clients.
+4. Reconsider execution leases and fencing for longer or side-effecting tasks.
 
 ## Baseline limitations
 
@@ -91,3 +97,42 @@ The complete [performance report](../benchmarks/REPORT.md) retains 66 trials, 19
 One trial overlapped a host suspend. Its measurements remain in the dataset and are explicitly labeled in the report. Follow-up duplication experiments identified a second visibility interval for some terminal duplicates. A change to recognize a committed terminal status after a skipped claim reduced median drain from 60.77 to 30.77 s across three trials per version. Each trial verified 20 job results after injecting 40 additional copies and observed zero dead letters. The new PostgreSQL integration cases hold the row lock on both failed and succeeded jobs and verify the terminal outcome without execution.
 
 Final checks passed **128 tests**, with 97% overall and 90% runtime statement coverage, plus Ruff, `pip check`, and Alembic schema checks at `0004`. Repeated real fault trials measured 30.05–30.22 s worker crash recovery and 3.46–4.54 s DynamoDB recovery for six audit events. The final post-change regression observed 30.17 s and 3.45 s respectively. The benchmark and recovery projects were stopped with their volumes retained. These are single-host burst and fault observations. Longer steady-state campaigns and external clients are necessary before claiming production capacity.
+
+## Day 7 portfolio and final verification
+
+The final portfolio milestone documents system architecture,
+API contracts, transaction boundaries, failure semantics,
+engineering decisions and technical interview explanations.
+
+The README includes measured performance results, benchmark
+figures and a reproducible local API quickstart.
+
+### Final local verification
+
+- Python 3.12.16.
+- 54 unit tests passed.
+- All 128 regression tests passed in 59.79 seconds.
+- Overall statement coverage: 97%.
+- Processing runtime statement coverage: 90%.
+- Ruff and dependency consistency checks passed.
+- Alembic revision 0004 is current with no schema drift.
+- Docker Compose configuration validation passed.
+- Documentation links, code fences and whitespace checks passed.
+- Gitleaks publication snapshot scan reported no leaks across
+  approximately 23.02 MB of scanned content.
+
+The final regression used an isolated Docker Compose project
+with alternate loopback ports and enabled the DynamoDB outage
+experiment. Test infrastructure was stopped afterward without
+deleting its volumes.
+
+No application behavior changed during the portfolio milestone.
+
+### Publication boundaries
+
+The local implementation and fault experiments are verified.
+Hosted GitHub Actions and live AWS deployment are not yet
+verified.
+
+The measured results characterize single-host synthetic workloads
+and do not establish production capacity or service-level guarantees.
